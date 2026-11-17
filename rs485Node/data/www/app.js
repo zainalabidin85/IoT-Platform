@@ -87,7 +87,7 @@ class RS485NodeUI {
     // Maps each sensor type to its card-grid element id — add a new
     // entry here (plus a <select> option and card grid in index.html)
     // when a new sensor type is added to the firmware.
-    static SENSOR_CARD_IDS = { th: 'thCards', co2: 'co2Cards', ec: 'ecCards', ph: 'phCards', npk: 'npkCards' };
+    static SENSOR_CARD_IDS = { th: 'thCards', co2: 'co2Cards', ec: 'ecCards', ph: 'phCards', npk: 'npkCards', level: 'levelCards' };
 
     updateSensorSelector(type) {
         if (!type) return;
@@ -126,12 +126,25 @@ class RS485NodeUI {
         this.setValueText('npkNValue', data?.npk_n, 0);
         this.setValueText('npkPValue', data?.npk_p, 0);
         this.setValueText('npkKValue', data?.npk_k, 0);
+        this.setValueText('levelValue', data?.level_percent, 1);
+        const levelDetail = document.getElementById('levelDetail');
+        if (levelDetail) {
+            levelDetail.textContent = (typeof data?.level_cm === 'number' && isFinite(data.level_cm))
+                ? `${data.level_cm.toFixed(1)} cm of water`
+                : (data?.sensor_type === 'level' && !data?.level_valid && data?.level_unit !== undefined)
+                    ? `raw ${data.level_raw}, unit ${data.level_unit}, dec ${data.level_decimals}`
+                    : 'Hydrostatic probe';
+        }
 
         this.setBadge('thBadge', !!data?.th_valid);
         this.setBadge('co2Badge', !!data?.co2_valid);
         this.setBadge('ecBadge', !!data?.ec_valid);
         this.setBadge('phBadge', !!data?.ph_valid);
         this.setBadge('npkBadge', !!data?.npk_valid);
+        this.setBadge('levelBadge', !!data?.level_valid);
+        lastLevelCm = (typeof data?.level_cm === 'number' && isFinite(data.level_cm)) ? data.level_cm : null;
+        const nowEl = document.getElementById('levelNowCm');
+        if (nowEl) nowEl.textContent = lastLevelCm === null ? '--' : lastLevelCm.toFixed(1);
     }
 
     updateMQTTSettings(config) {
@@ -191,6 +204,19 @@ class RS485NodeUI {
 }
 
 let currentSensorType = 'th';
+let lastLevelCm = null;   // latest probe reading in cm, for "Use current"
+
+function useCurrentLevel(inputId) {
+    const msgEl = document.getElementById('offsetMsg');
+    if (lastLevelCm === null) {
+        msgEl.textContent = 'No reading from the probe yet.';
+        msgEl.className = 'wizard-msg err';
+        return;
+    }
+    document.getElementById(inputId).value = lastLevelCm.toFixed(1);
+    msgEl.textContent = 'Captured — tap Save to keep it.';
+    msgEl.className = 'wizard-msg ok';
+}
 
 // Maps each sensor type to its offset-group element id and the input
 // fields it owns — mirrors RS485NodeUI.SENSOR_CARD_IDS. Add an entry here
@@ -202,6 +228,7 @@ const OFFSET_GROUPS = {
     ec:  { groupId: 'offEc',  fields: { ec_tds_value: 'offEcTds' } },
     ph:  { groupId: 'offPh',  fields: { ph_value: 'offPhValue', ph_temp_c: 'offPhTempC' } },
     npk: { groupId: 'offNpk', fields: { npk_n: 'offNpkN', npk_p: 'offNpkP', npk_k: 'offNpkK' } },
+    level: { groupId: 'offLevel', fields: { level_empty_cm: 'offLevelEmptyCm', level_full_cm: 'offLevelFullCm' } },
 };
 
 async function selectSensor(type) {

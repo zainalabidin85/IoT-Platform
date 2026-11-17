@@ -41,6 +41,7 @@
                     <option value="ec">CWT-BL EC/TDS</option>
                     <option value="ph">CWT-BL pH</option>
                     <option value="npk">RS-NPK-N01 Soil NPK</option>
+                    <option value="level">Hydrostatic Water Level</option>
                 </select>
             </div>
 
@@ -189,6 +190,21 @@
                     </div>
                 </div>
             </div>
+
+            <div class="sensors-grid" id="levelCards" style="display:none">
+                <div class="sensor-card level-card">
+                    <div class="card-header">
+                        <span class="card-icon">🛢️</span>
+                        <span class="card-title">Water Level</span>
+                    </div>
+                    <div class="card-value" id="levelValue">--.-</div>
+                    <div class="card-unit">% full</div>
+                    <div class="card-footer">
+                        <span class="voltage" id="levelDetail">Hydrostatic probe</span>
+                        <span class="cal-badge" id="levelBadge">● Live</span>
+                    </div>
+                </div>
+            </div>
         </div>
 
         <div class="nav-bar">
@@ -249,6 +265,12 @@
                     <div class="setting-row"><label>Nitrogen N (mg/kg)</label><input type="number" step="1" id="offNpkN"></div>
                     <div class="setting-row"><label>Phosphorus P (mg/kg)</label><input type="number" step="1" id="offNpkP"></div>
                     <div class="setting-row"><label>Potassium K (mg/kg)</label><input type="number" step="1" id="offNpkK"></div>
+                </div>
+                <div class="offset-group" id="offLevel" style="display:none">
+                    <p style="font-size:12px; color:#86868b; margin:0 0 12px;">Water above the probe, in cm (probe range 0–200). Fill the tank to each level and tap <b>Use current</b>, or type the value.</p>
+                    <div class="setting-row"><label>Empty level (0 %)</label><input type="number" step="0.1" id="offLevelEmptyCm"><button type="button" class="use-current" onclick="useCurrentLevel('offLevelEmptyCm')">Use current</button></div>
+                    <div class="setting-row"><label>Full level (100 %)</label><input type="number" step="0.1" id="offLevelFullCm"><button type="button" class="use-current" onclick="useCurrentLevel('offLevelFullCm')">Use current</button></div>
+                    <p style="font-size:12px; color:#86868b; margin:4px 0 12px;">Current reading: <b id="levelNowCm">--</b> cm</p>
                 </div>
 
                 <button class="save-button" id="offsetSaveBtn" onclick="saveOffsets()">Save Offset</button>

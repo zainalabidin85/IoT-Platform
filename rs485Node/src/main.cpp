@@ -3,6 +3,9 @@
  *  - CWT-TH03S-H temperature/humidity probe (Modbus RTU, slave ID 1)
  *  - CWT CO2+Temp+Humidity integrated sensor (Modbus RTU, slave ID 1)
  *  - RS-NPK-N01-TR soil NPK fertility sensor (Modbus RTU, slave ID 1)
+ *  - Hydrostatic (submersible pressure) water level probe, 0-2 m
+ *    (Modbus RTU, slave ID 1) — reported as % between the calibrated
+ *    empty and full levels
  *
  * Only one sensor is ever physically wired to the bus at a time —
  * both ship with the same factory default slave ID (1), so no
@@ -40,7 +43,7 @@
 /**************************************************************
  * VERSION
  **************************************************************/
-static const char* FW_VERSION       = "1.2.0";
+static const char* FW_VERSION       = "1.3.0";
 static const uint8_t API_VERSION    = 1;
 static const char* PLATFORM_API_URL = "https://api-iot.unitani.com";
 static const char* NODE_TYPE        = "rs485node";
@@ -118,7 +121,7 @@ static const uint8_t SENSOR_SLAVE_ID = 1;  // factory default for all supported 
 // baud entry in sensorBaud(), a read branch in sensorTick(), a JSON block
 // in mqttPublishNow()/the /api/data route, and a matching <option> + card
 // grid + SENSOR_CARD_IDS entry in the dashboard (data/www/index.html, app.js).
-enum SensorType : uint8_t { SENSOR_TH = 0, SENSOR_CO2 = 1, SENSOR_EC = 2, SENSOR_PH = 3, SENSOR_NPK = 4 };
+enum SensorType : uint8_t { SENSOR_TH = 0, SENSOR_CO2 = 1, SENSOR_EC = 2, SENSOR_PH = 3, SENSOR_NPK = 4, SENSOR_LEVEL = 5 };
 static SensorType sensorType = SENSOR_TH;
 
 static const char* sensorTypeStr(SensorType t){
@@ -127,6 +130,7 @@ static const char* sensorTypeStr(SensorType t){
     case SENSOR_EC:  return "ec";
     case SENSOR_PH:  return "ph";
     case SENSOR_NPK: return "npk";
+    case SENSOR_LEVEL: return "level";
     default:         return "th";
   }
 }
@@ -135,14 +139,41 @@ static SensorType sensorTypeFromStr(const String& s){
   if (s == "ec")  return SENSOR_EC;
   if (s == "ph")  return SENSOR_PH;
   if (s == "npk") return SENSOR_NPK;
+  if (s == "level") return SENSOR_LEVEL;
   return SENSOR_TH;
 }
 
 // CWT-TH03S-H, the CO2 sensor, and the RS-NPK-N01-TR default to 4800 baud;
-// the CWT-BL EC/TDS and pH transmitters default to 9600 baud — the UART
-// must be reconfigured when switching between the two groups.
+// the CWT-BL EC/TDS and pH transmitters and the hydrostatic level probe
+// default to 9600 baud — the UART must be reconfigured when switching
+// between the two groups.
 static uint32_t sensorBaud(SensorType t){
-  return (t == SENSOR_EC || t == SENSOR_PH) ? 9600 : 4800;
+  return (t == SENSOR_EC || t == SENSOR_PH || t == SENSOR_LEVEL) ? 9600 : 4800;
+}
+
+// Hydrostatic level probe — generic RS485 pressure/level transmitter map:
+//   0x0002 unit code, 0x0003 decimal places (0-3), 0x0004 reading (int16).
+// The reading is converted to cm of water above the probe, then to %
+// between the two calibration points (empty level -> 0 %, full level ->
+// 100 %), set from the settings panel. Unit codes not in this
+// table are reported as invalid with the raw code in /api/data so the map
+// can be extended once seen on real hardware.
+static const float LEVEL_DEFAULT_EMPTY_CM = 0.0f;
+static const float LEVEL_DEFAULT_FULL_CM  = 200.0f;  // 2 m probe range
+
+static bool levelUnitToCm(uint16_t unit, float value, float& cmOut){
+  switch (unit) {
+    case 0: cmOut = value * 101971.6f;  return true;  // MPa
+    case 1: cmOut = value * 10.19716f;  return true;  // kPa
+    case 2: cmOut = value * 0.0101972f; return true;  // Pa
+    case 3: cmOut = value * 1019.716f;  return true;  // bar
+    case 4: cmOut = value * 1.019716f;  return true;  // mbar
+    case 5: cmOut = value * 1000.0f;    return true;  // kg/cm2
+    case 6: cmOut = value * 70.307f;    return true;  // psi
+    case 7: cmOut = value * 100.0f;     return true;  // mH2O
+    case 8: cmOut = value * 0.1f;       return true;  // mmH2O
+    default: return false;
+  }
 }
 
 /**************************************************************
@@ -233,6 +264,13 @@ struct Sensors {
   float npk_p = NAN;
   float npk_k = NAN;
   bool  npk_valid = false;
+
+  float level_percent = NAN;         // hydrostatic probe, % between empty and full calibration
+  float level_cm = NAN;              // water column above probe (local UI/debug only)
+  int16_t  level_raw = 0;            // raw register values, for field diagnosis
+  uint16_t level_unit = 0;
+  uint16_t level_decimals = 0;
+  bool  level_valid = false;
 };
 
 // User-adjustable calibration offsets, added to the raw reading in
@@ -251,6 +289,9 @@ struct CalOffsets {
   float npk_n = 0;
   float npk_p = 0;
   float npk_k = 0;
+  // Two-point level calibration (cm of water above the probe), not offsets.
+  float level_empty_cm = LEVEL_DEFAULT_EMPTY_CM;  // reads as 0 %
+  float level_full_cm  = LEVEL_DEFAULT_FULL_CM;   // reads as 100 %
 };
 
 static WifiStatus wifiSt;
@@ -467,6 +508,12 @@ static void loadOffsets(){
   calOff.npk_n                = prefs.getFloat("npkn", 0);
   calOff.npk_p                = prefs.getFloat("npkp", 0);
   calOff.npk_k                = prefs.getFloat("npkk", 0);
+  calOff.level_empty_cm       = prefs.getFloat("lvlempty", LEVEL_DEFAULT_EMPTY_CM);
+  calOff.level_full_cm        = prefs.getFloat("lvlfull", LEVEL_DEFAULT_FULL_CM);
+  if (!(calOff.level_full_cm > calOff.level_empty_cm)) {
+    calOff.level_empty_cm = LEVEL_DEFAULT_EMPTY_CM;
+    calOff.level_full_cm  = LEVEL_DEFAULT_FULL_CM;
+  }
   prefs.end();
 }
 
@@ -483,6 +530,8 @@ static void saveOffsets(){
   prefs.putFloat("npkn", calOff.npk_n);
   prefs.putFloat("npkp", calOff.npk_p);
   prefs.putFloat("npkk", calOff.npk_k);
+  prefs.putFloat("lvlempty", calOff.level_empty_cm);
+  prefs.putFloat("lvlfull", calOff.level_full_cm);
   prefs.end();
 }
 
@@ -509,6 +558,10 @@ static void clearInactiveSensorReadings(){
   if (sensorType != SENSOR_NPK) {
     sens.npk_valid = false;
     sens.npk_n = sens.npk_p = sens.npk_k = NAN;
+  }
+  if (sensorType != SENSOR_LEVEL) {
+    sens.level_valid = false;
+    sens.level_percent = sens.level_cm = NAN;
   }
 }
 
@@ -590,6 +643,33 @@ static void sensorTick(){
       }
       break;
     }
+    case SENSOR_LEVEL: {
+      // Generic level transmitter: 0x0002 unit, 0x0003 decimals, 0x0004 reading (int16)
+      uint8_t r = modbusNode.readHoldingRegisters(0x0002, 3);
+      if (r == modbusNode.ku8MBSuccess) {
+        sens.level_unit     = modbusNode.getResponseBuffer(0);
+        sens.level_decimals = modbusNode.getResponseBuffer(1);
+        sens.level_raw      = (int16_t)modbusNode.getResponseBuffer(2);
+        float value = sens.level_raw / powf(10.0f, (float)min<uint16_t>(sens.level_decimals, 3));
+        float cm;
+        if (levelUnitToCm(sens.level_unit, value, cm)) {
+          sens.level_cm = cm;
+          float pct = (cm - calOff.level_empty_cm)
+                      / (calOff.level_full_cm - calOff.level_empty_cm) * 100.0f;
+          sens.level_percent = constrain(pct, 0.0f, 100.0f);
+          sens.level_valid = true;
+        } else {
+          sens.level_valid = false;
+          sens.level_percent = sens.level_cm = NAN;
+          Serial.printf("[Modbus] Level: unknown unit code %u (raw=%d dec=%u)\n",
+                        sens.level_unit, sens.level_raw, sens.level_decimals);
+        }
+      } else {
+        sens.level_valid = false;
+        Serial.printf("[Modbus] Level sensor error: 0x%02X\n", r);
+      }
+      break;
+    }
   }
 }
 
@@ -633,6 +713,9 @@ static void mqttPublishNow(){
       doc["npk_n"] = sens.npk_n;
       doc["npk_p"] = sens.npk_p;
       doc["npk_k"] = sens.npk_k;
+      break;
+    case SENSOR_LEVEL:
+      doc["level_percent"] = sens.level_percent;
       break;
   }
 
@@ -682,6 +765,12 @@ static void mqttPublishNow(){
       if (!isnan(sens.npk_k)) {
         dtostrf(sens.npk_k, 0, 0, tmp);
         esp_mqtt_client_publish(mqttHandle, (base + "/npk_k").c_str(), tmp, 0, qos, retain);
+      }
+      break;
+    case SENSOR_LEVEL:
+      if (!isnan(sens.level_percent)) {
+        dtostrf(sens.level_percent, 0, 1, tmp);
+        esp_mqtt_client_publish(mqttHandle, (base + "/level_percent").c_str(), tmp, 0, qos, retain);
       }
       break;
   }
@@ -1024,7 +1113,7 @@ static void setupRoutes_STA(){
 
   server.on("/api/data", HTTP_GET, [](AsyncWebServerRequest *req){
     if (!requireAuthOr401(req)) return;
-    StaticJsonDocument<640> doc;
+    StaticJsonDocument<896> doc;
     doc["ok"] = true;
     doc["sensor_type"] = sensorTypeStr(sensorType);
     doc["temp_c"] = sens.temp_c;
@@ -1043,6 +1132,12 @@ static void setupRoutes_STA(){
     doc["npk_p"] = sens.npk_p;
     doc["npk_k"] = sens.npk_k;
     doc["npk_valid"] = sens.npk_valid;
+    doc["level_percent"] = sens.level_percent;
+    doc["level_cm"] = sens.level_cm;
+    doc["level_raw"] = sens.level_raw;
+    doc["level_unit"] = sens.level_unit;
+    doc["level_decimals"] = sens.level_decimals;
+    doc["level_valid"] = sens.level_valid;
     sendJson(req, doc);
   });
 
@@ -1066,7 +1161,7 @@ static void setupRoutes_STA(){
         sendJson(req, out); return;
       }
       String type = in["type"] | "";
-      if (type != "th" && type != "co2" && type != "ec" && type != "ph" && type != "npk"){
+      if (type != "th" && type != "co2" && type != "ec" && type != "ph" && type != "npk" && type != "level"){
         out["ok"] = false; out["err"] = "invalid_type";
         sendJson(req, out); return;
       }
@@ -1111,7 +1206,7 @@ static void setupRoutes_STA(){
 
   server.on("/api/settings/offsets", HTTP_GET, [](AsyncWebServerRequest *req){
     if (!requireAuthOr401(req)) return;
-    StaticJsonDocument<384> doc;
+    StaticJsonDocument<512> doc;
     doc["ok"] = true;
     doc["temp_c"] = calOff.temp_c;
     doc["humidity_percent"] = calOff.humidity_percent;
@@ -1124,6 +1219,8 @@ static void setupRoutes_STA(){
     doc["npk_n"] = calOff.npk_n;
     doc["npk_p"] = calOff.npk_p;
     doc["npk_k"] = calOff.npk_k;
+    doc["level_empty_cm"] = calOff.level_empty_cm;
+    doc["level_full_cm"] = calOff.level_full_cm;
     sendJson(req, doc);
   });
 
@@ -1132,7 +1229,7 @@ static void setupRoutes_STA(){
     NULL,
     [](AsyncWebServerRequest *req, uint8_t *data, size_t len, size_t, size_t){
       if (!requireAuthOr401(req)) return;
-      StaticJsonDocument<384> in;
+      StaticJsonDocument<768> in;
       StaticJsonDocument<128> out;
       if (deserializeJson(in, data, len)){
         out["ok"] = false; out["err"] = "bad_json";
@@ -1149,6 +1246,16 @@ static void setupRoutes_STA(){
       if (in.containsKey("npk_n"))                 calOff.npk_n                = in["npk_n"].as<float>();
       if (in.containsKey("npk_p"))                 calOff.npk_p                = in["npk_p"].as<float>();
       if (in.containsKey("npk_k"))                 calOff.npk_k                = in["npk_k"].as<float>();
+      if (in.containsKey("level_empty_cm") || in.containsKey("level_full_cm")) {
+        float empty = in.containsKey("level_empty_cm") ? in["level_empty_cm"].as<float>() : calOff.level_empty_cm;
+        float full  = in.containsKey("level_full_cm")  ? in["level_full_cm"].as<float>()  : calOff.level_full_cm;
+        if (!(full > empty)) {
+          out["ok"] = false; out["err"] = "full level must be higher than empty level";
+          sendJson(req, out); return;
+        }
+        calOff.level_empty_cm = empty;
+        calOff.level_full_cm  = full;
+      }
       saveOffsets();
       out["ok"] = true;
       sendJson(req, out);

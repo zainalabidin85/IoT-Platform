@@ -295,6 +295,15 @@ body {
     color: #a2845e;
 }
 
+/* Hydrostatic water level card theme (small accent) */
+.level-card .card-icon {
+    filter: drop-shadow(0 4px 10px rgba(6, 182, 212, 0.35));
+}
+.level-card .cal-badge {
+    background: rgba(6, 182, 212, 0.12);
+    color: #06b6d4;
+}
+
 .value-update {
     animation: valuePulse 0.2s ease;
 }
@@ -548,4 +557,22 @@ body {
 @media (max-width: 480px) {
     .container { border-radius: 0; }
     .sensors-grid { grid-template-columns: 1fr; }
+}
+
+/* "Use current" capture button on level calibration rows */
+.use-current {
+    margin-left: 8px;
+    padding: 6px 10px;
+    border: 0;
+    border-radius: 8px;
+    background: rgba(6, 182, 212, 0.12);
+    color: #0891b2;
+    font-size: 12px;
+    font-weight: 600;
+    white-space: nowrap;
+    cursor: pointer;
+}
+#offLevel .setting-row input[type="number"] {
+    width: 90px;
+    margin-left: auto;
 }
