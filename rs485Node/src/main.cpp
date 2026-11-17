@@ -43,7 +43,7 @@
 /**************************************************************
  * VERSION
  **************************************************************/
-static const char* FW_VERSION       = "1.3.0";
+static const char* FW_VERSION       = "1.3.1";
 static const uint8_t API_VERSION    = 1;
 static const char* PLATFORM_API_URL = "https://api-iot.unitani.com";
 static const char* NODE_TYPE        = "rs485node";
@@ -691,6 +691,7 @@ static void mqttPublishNow(){
   bool retain = mqttCfg.retain;
 
   StaticJsonDocument<384> doc;
+  doc["fw"] = FW_VERSION;   // lets the platform track the running version (devices.meta.fw)
   doc["sensor_type"] = sensorTypeStr(sensorType);
   switch (sensorType) {
     case SENSOR_TH:
