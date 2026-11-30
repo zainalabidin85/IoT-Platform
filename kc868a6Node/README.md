@@ -18,6 +18,7 @@ ESP32-based 6-relay controller firmware for the [KinCony KC868-A6](https://www.k
 | EC sensor | GPIO36 (A1) | 0–5V analog |
 | Water level sensor | GPIO39 (A2) | 0–5V analog |
 | DS18B20 temperature | GPIO32 (IO1) | 1-Wire |
+| RS485 RX / TX | GPIO14 / GPIO27 | Modbus RTU, original KC868-A6 only (not A6v3) |
 
 ---
 
@@ -29,6 +30,7 @@ ESP32-based 6-relay controller firmware for the [KinCony KC868-A6](https://www.k
 - **DS18B20** temperature reading (non-blocking, every 10 s)
 - **EC sensor** with two-point calibration: `EC (mS/cm) = (V − offset) × slope`
 - **Water level sensor** with min/max voltage calibration: `% = clamp((V − vMin) / (vMax − vMin) × 100, 0, 100)`
+- **RS485 sensor** (off by default) — one Modbus RTU sensor at a time, slave ID 1, chosen on the web page: temperature/humidity, CO2, EC/TDS, pH, soil NPK or water level probe. Readings use the same field names as rs485Node and are added to the telemetry together with `sensor_type`. API: `GET /api/rs485`, `POST /api/rs485/type`, `POST /api/rs485/cal`
 - Captive-portal Wi-Fi setup (AP mode on first boot)
 - **Platform provisioning** — connects to `iot.unitani.com` using your topic and API key; MQTT credentials are configured automatically
 - Telemetry published to MQTT every 30 s, and on every relay/input state change

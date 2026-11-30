@@ -198,6 +198,26 @@
 
   </div>
 
+  <div class="section-title">RS485 Sensor</div>
+  <div class="cal-card" style="margin-bottom:18px">
+    <div class="cal-field">
+      <label for="rsType">Connected sensor (one at a time)</label>
+      <select id="rsType" style="width:100%;padding:10px 12px;font-size:14px;border-radius:10px;border:1px solid #d2d2d7;background:white">
+        <option value="none">None</option>
+        <option value="th">Temperature + humidity (CWT-TH03S-H)</option>
+        <option value="co2">CO2 + temperature + humidity (CWT)</option>
+        <option value="ec">EC / TDS (CWT-BL)</option>
+        <option value="ph">pH (CWT-BL)</option>
+        <option value="npk">Soil NPK (RS-NPK-N01-TR)</option>
+        <option value="level">Water level probe, 0–2 m</option>
+      </select>
+    </div>
+    <span class="badge" id="rsStatus">—</span>
+    <div class="sensor-grid" id="rsCards" style="margin:16px 0 0"></div>
+    <div id="rsCal"></div>
+    <div class="cal-err" id="rsErr"></div>
+  </div>
+
   <div class="section-title">Relays</div>
   <div class="relay-grid" id="relayGrid"></div>
 
@@ -743,13 +763,99 @@
     } catch(e) { showToast('Error'); }
   }
 
+  // ---- RS485 sensor ----
+  const RS_FIELDS = {
+    humidity_percent:['Humidity','%'], temp_c:['Temperature','°C'],
+    co2_humidity_percent:['Humidity','%'], co2_temp_c:['Temperature','°C'], co2_ppm:['CO2','ppm'],
+    ec_tds_value:['EC / TDS',''], ph_temp_c:['Probe temperature','°C'], ph_value:['pH',''],
+    npk_n:['Nitrogen','mg/kg'], npk_p:['Phosphorus','mg/kg'], npk_k:['Potassium','mg/kg'],
+    level_percent:['Water level','%'], level_empty_cm:['Empty level (0 %)','cm'], level_full_cm:['Full level (100 %)','cm']
+  };
+  const RS_TYPES = { none:[], th:['humidity_percent','temp_c'], co2:['co2_humidity_percent','co2_temp_c','co2_ppm'],
+    ec:['ec_tds_value'], ph:['ph_temp_c','ph_value'], npk:['npk_n','npk_p','npk_k'], level:['level_percent'] };
+  let rsShown = null, rsLevelCm = null;
+
+  function rsError(msg) {
+    const el = document.getElementById('rsErr');
+    el.textContent = msg || '';
+    el.className = 'cal-err' + (msg ? ' show' : '');
+  }
+
+  async function rsPost(url, params) {
+    const r = await fetch(url, { method:'POST', headers:{'Content-Type':'application/x-www-form-urlencoded'},
+                                 body:new URLSearchParams(params).toString() });
+    return r.json();
+  }
+
+  // Built once per sensor so typing is not overwritten by the poll.
+  function rsBuild(d) {
+    rsShown = d.type;
+    rsError('');
+    document.getElementById('rsType').value = d.type;
+    document.getElementById('rsCards').innerHTML = (RS_TYPES[d.type] || []).map(k =>
+      `<div class="sensor-card"><div class="sensor-label">${RS_FIELDS[k][0]}</div>
+       <div class="sensor-value" id="rs_${k}">—</div><div class="sensor-unit">${RS_FIELDS[k][1]}</div></div>`).join('');
+    const keys = Object.keys(d.cal || {});
+    const level = d.type === 'level';
+    document.getElementById('rsCal').innerHTML = !keys.length ? '' :
+      `<h3 style="margin-top:18px">${level ? 'Level calibration' : 'Calibration offset (added to the reading)'}</h3>` +
+      keys.map(k => `<div class="cal-field"><label for="rc_${k}">${RS_FIELDS[k][0]} ${RS_FIELDS[k][1]}</label>
+        <input type="number" step="any" id="rc_${k}" value="${d.cal[k]}"></div>` +
+        (level ? `<button class="btn-capture" onclick="rsCapture('${k}')">Use current level</button>` : '')).join('') +
+      '<div class="wiz-nav"><button class="btn-save" onclick="rsSave()">Save</button></div>';
+  }
+
+  async function fetchRs485() {
+    try {
+      const d = await (await fetch('/api/rs485')).json();
+      if (!d.ok) return;
+      if (d.type !== rsShown) rsBuild(d);
+      rsLevelCm = d.level_cm === undefined ? null : d.level_cm;
+      (RS_TYPES[d.type] || []).forEach(k =>
+        setText('rs_' + k, d.values[k] === undefined ? '—' : d.values[k]));
+      const b = document.getElementById('rsStatus');
+      if (d.type === 'none')   { b.textContent = 'Off'; b.className = 'badge warning'; }
+      else if (d.valid)        { b.textContent = d.error ? 'Last read failed' : 'Reading'; b.className = 'badge ' + (d.error ? 'warning' : 'success'); }
+      else if (d.error)        { b.textContent = 'No reading (error 0x' + d.error.toString(16).toUpperCase() + ', ' + d.baud + ' baud)'; b.className = 'badge error'; }
+      else if (d.type === 'level' && d.level_unit) { b.textContent = 'Unknown unit code ' + d.level_unit; b.className = 'badge error'; }
+      else                     { b.textContent = 'Waiting for sensor'; b.className = 'badge warning'; }
+    } catch(e) {}
+  }
+
+  async function rsSave() {
+    const params = {};
+    document.querySelectorAll('#rsCal input').forEach(i => params[i.id.slice(3)] = i.value);
+    try {
+      const d = await rsPost('/api/rs485/cal', params);
+      if (d.ok) { rsError(''); showToast('RS485 calibration saved'); }
+      else rsError(d.error === 'invalid value' ? 'Check the values. Full level must be higher than empty level.' : (d.error || 'Save failed.'));
+    } catch(e) { rsError('Request failed.'); }
+  }
+
+  function rsCapture(key) {
+    if (rsLevelCm === null) { rsError('No level reading yet.'); return; }
+    document.getElementById('rc_' + key).value = rsLevelCm.toFixed(1);
+  }
+  window.rsSave = rsSave; window.rsCapture = rsCapture;
+
+  document.getElementById('rsType').addEventListener('change', async e => {
+    try {
+      const d = await rsPost('/api/rs485/type', { type: e.target.value });
+      if (d.ok) showToast('RS485 sensor selected'); else rsError(d.error || 'Could not change sensor.');
+    } catch(err) { rsError('Request failed.'); }
+    rsShown = null;
+    fetchRs485();
+  });
+
   // ---- Init ----
   window.addEventListener('load', () => {
     renderRelayGrid();
     renderInputGrid();
     fetchStatus();
     fetchSensors();
+    fetchRs485();
     setInterval(fetchStatus,  3000);
+    setInterval(fetchRs485,   3000);
     setInterval(fetchSensors, 10000);  // sensors update every 10s on device
   });
 </script>

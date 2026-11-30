@@ -14,6 +14,9 @@
  *   GPIO39 (A2): Water level sensor, 0–5V
  *   GPIO32 (1W1): DS18B20 temperature sensor
  *
+ * RS485 (Modbus RTU, one sensor at a time, slave ID 1):
+ *   GPIO14: RX   GPIO27: TX   (original KC868-A6, not the A6v3)
+ *
  * MQTT topics (base topic example: a6/a6-001):
  *   Relay command : <base>/relay/<1-6>/set   payload: ON|OFF|1|0|TOGGLE
  *   Relay state   : <base>/relay/<1-6>/state (retained)
@@ -41,6 +44,8 @@
 #include <Adafruit_SSD1306.h>
 #include <OneWire.h>
 #include <DallasTemperature.h>
+#include <ModbusMaster.h>
+#include "rs485_sensors.h"
 
 static const char ISRG_ROOT_X1[] PROGMEM = R"EOF(
 -----BEGIN CERTIFICATE-----
@@ -101,6 +106,13 @@ static const uint32_t  OLED_PAGE_MS = 4000;
 #define PIN_WATER_ADC 39   // ANALOG_A2 (0-5V)
 #define PIN_ONEWIRE   32   // 1-Wire Bus 1 (DS18B20)
 
+// -------------------- RS485 --------------------
+#define PIN_RS485_RX    14
+#define PIN_RS485_TX    27
+#define RS485_SLAVE_ID  1
+#define RS485_POLL_MS   2000
+#define RS485_MAX_FAILS 3     // consecutive failed reads before a reading is dropped
+
 // GPIO0 doubles as the onboard BOOT button. It only matters for entering
 // the UART download mode while held during power-on/reset; once the app is
 // running it's a free, debounced input we reuse for a runtime factory reset
@@ -152,7 +164,7 @@ Preferences prefs;
 
 static const char* PLATFORM_API_URL = "https://api-iot.unitani.com";
 static const char* NODE_TYPE        = "kc868a6Node";
-static const char* FW_VERSION       = "1.0.8";
+static const char* FW_VERSION       = "1.1.0";
 static String       _otaTopic;
 static String        pendingOtaUrl;   // set from MQTT callback, consumed in loop()
 
@@ -307,6 +319,110 @@ static inline bool requireAuthOr401(AsyncWebServerRequest* r) {
   return false;
 }
 
+// -------------------- RS485 --------------------
+// Modbus runs in its own task: ModbusMaster blocks for up to 2 s when the
+// sensor does not answer, and loop() must keep polling the digital inputs.
+// rs485Mux guards everything below that other tasks read or write.
+static portMUX_TYPE  rs485Mux = portMUX_INITIALIZER_UNLOCKED;
+static Rs485Type     rs485Type = RS485_NONE;   // selected sensor
+static Rs485Cal      rs485Cal;
+static Rs485Reading  rs485Last;
+static ModbusMaster  rs485Bus;
+
+static Rs485Reading rs485Snapshot() {
+  portENTER_CRITICAL(&rs485Mux);
+  Rs485Reading s = rs485Last;
+  portEXIT_CRITICAL(&rs485Mux);
+  return s;
+}
+
+static void rs485Load() {
+  Preferences p;
+  p.begin("rs485", true);
+  const uint8_t t = p.getUChar("type", RS485_NONE);
+  rs485Type = t < RS485_TYPE_COUNT ? (Rs485Type)t : RS485_NONE;
+  for (uint8_t i = 0; i < RS485_TYPE_COUNT; i++)
+    for (uint8_t j = 0; j < RS485_MAX_FIELDS; j++)
+      if (RS485_DEFS[i].fields[j].nvs)
+        rs485Cal.offset[i][j] = p.getFloat(RS485_DEFS[i].fields[j].nvs, 0.0f);
+  const float e = p.getFloat("lv_e", rs485Cal.levelEmptyCm);
+  const float f = p.getFloat("lv_f", rs485Cal.levelFullCm);
+  if (f > e) { rs485Cal.levelEmptyCm = e; rs485Cal.levelFullCm = f; }
+  p.end();
+  rs485Last.type = rs485Type;
+}
+
+static void rs485SetType(Rs485Type t) {
+  Preferences p;
+  p.begin("rs485", false);
+  p.putUChar("type", (uint8_t)t);
+  p.end();
+  Rs485Reading fresh;
+  fresh.type = t;
+  portENTER_CRITICAL(&rs485Mux);
+  rs485Type = t;
+  rs485Last = fresh;
+  portEXIT_CRITICAL(&rs485Mux);
+}
+
+static void rs485Idle() { vTaskDelay(1); }
+
+static void rs485Task(void*) {
+  Rs485Type active = RS485_NONE;
+  uint32_t  baud   = 0;
+  uint8_t   fails  = 0;
+  for (;;) {
+    portENTER_CRITICAL(&rs485Mux);
+    const Rs485Type want = rs485Type;
+    const Rs485Cal  cal  = rs485Cal;
+    portEXIT_CRITICAL(&rs485Mux);
+
+    if (want != active) { active = want; fails = 0; }
+    if (active == RS485_NONE) { vTaskDelay(pdMS_TO_TICKS(500)); continue; }
+
+    const Rs485Def& d = RS485_DEFS[active];
+    if (baud != d.baud) {
+      if (baud) Serial2.end();
+      Serial2.begin(d.baud, SERIAL_8N1, PIN_RS485_RX, PIN_RS485_TX);
+      rs485Bus.begin(RS485_SLAVE_ID, Serial2);
+      rs485Bus.idle(rs485Idle);
+      baud = d.baud;
+      vTaskDelay(pdMS_TO_TICKS(50));
+    }
+
+    const uint8_t rc = rs485Bus.readHoldingRegisters(d.startReg, d.regCount);
+    Rs485Reading res;
+    res.type = active;
+    if (rc == rs485Bus.ku8MBSuccess) {
+      uint16_t regs[3] = {};
+      for (uint8_t i = 0; i < d.regCount; i++) regs[i] = rs485Bus.getResponseBuffer(i);
+      rs485Decode(active, regs, cal, res);
+      fails = 0;
+    } else {
+      if (fails < RS485_MAX_FAILS) fails++;
+      Serial.printf("[RS485] %s read error 0x%02X\n", d.id, rc);
+    }
+
+    portENTER_CRITICAL(&rs485Mux);
+    if (rs485Type == active) {          // ignore a result from a sensor just deselected
+      if (rc == 0 || fails >= RS485_MAX_FAILS) rs485Last = res;
+      rs485Last.error = rc;
+    }
+    portEXIT_CRITICAL(&rs485Mux);
+    vTaskDelay(pdMS_TO_TICKS(RS485_POLL_MS));
+  }
+}
+
+// Adds sensor_type and the valid readings to a JSON document.
+static void rs485AddReadings(JsonObject o, const Rs485Reading& s) {
+  if (s.type == RS485_NONE) return;
+  const Rs485Def& d = RS485_DEFS[s.type];
+  o["sensor_type"] = d.id;
+  if (!s.valid) return;
+  for (uint8_t i = 0; i < RS485_MAX_FIELDS && d.fields[i].key; i++)
+    o[d.fields[i].key] = serialized(String(s.v[i], (unsigned int)d.fields[i].decimals));
+}
+
 // -------------------- MQTT publish --------------------
 static void mqttPublishRetained(const String& topic, const char* payload) {
   if (!mqttConnected) return;
@@ -340,7 +456,7 @@ static void publishAllInputStates() {
 
 static void publishTelemetry() {
   if (!mqttConnected || !baseTopic.length()) return;
-  StaticJsonDocument<512> doc;
+  DynamicJsonDocument doc(1536);   // heap: also called from the small MQTT task stack
   JsonArray relays = doc.createNestedArray("relay");
   for (int i = 0; i < NUM_RELAYS; i++) relays.add(relayState[i] ? 1 : 0);
   JsonArray ins = doc.createNestedArray("input");
@@ -348,11 +464,12 @@ static void publishTelemetry() {
   if (!isnan(tempC))        doc["temperature"]  = serialized(String(tempC, 1));
   if (!isnan(ecVoltage))    doc["ec"]           = serialized(String((ecVoltage - ecOffset) * ecSlope, 2));
   if (!isnan(waterPercent)) doc["water_level"]  = serialized(String(waterPercent, 1));
+  rs485AddReadings(doc.as<JsonObject>(), rs485Snapshot());
   doc["fw"] = FW_VERSION;
   doc["ts_ms"] = millis();
-  char buf[512];
-  serializeJson(doc, buf, sizeof(buf));
-  esp_mqtt_client_publish(mqttHandle, (baseTopic + "/telemetry").c_str(), buf, 0, 0, 0);
+  String buf;
+  serializeJson(doc, buf);
+  esp_mqtt_client_publish(mqttHandle, (baseTopic + "/telemetry").c_str(), buf.c_str(), 0, 0, 0);
 }
 
 // -------------------- OLED --------------------
@@ -406,6 +523,23 @@ static void updateOLED() {
     display.setCursor(0, 54);
     display.print("FW: ");
     display.print(FW_VERSION);
+  } else if (oledPage == 2) {
+    // Page 2 — RS485 sensor (only shown when one is selected)
+    const Rs485Reading s = rs485Snapshot();
+    const Rs485Def& d = RS485_DEFS[s.type];
+    if (!s.valid) {
+      display.setCursor(0, 33);
+      display.printf("RS485 %s: no data", d.id);
+      display.setCursor(0, 43);
+      display.printf("Error 0x%02X", s.error);
+    } else {
+      for (uint8_t i = 0; i < RS485_MAX_FIELDS && d.fields[i].key; i++) {
+        display.setCursor(0, 33 + i * 10);
+        String name = d.fields[i].key;
+        if (name.length() > 13) name = name.substring(0, 13);
+        display.print(name + " " + String(s.v[i], (unsigned int)d.fields[i].decimals));
+      }
+    }
   } else {
     // Page 1 — Sensor readings
     char buf[22];
@@ -962,6 +1096,97 @@ static void setupRoutes_STA() {
     r->send(200, "application/json", "{\"ok\":true}");
   });
 
+  // RS485: selected sensor, readings and calibration
+  server.on("/api/rs485", HTTP_GET, [](AsyncWebServerRequest *r){
+    if (!requireAuthOr401(r)) return;
+    const Rs485Reading s = rs485Snapshot();
+    portENTER_CRITICAL(&rs485Mux);
+    const Rs485Cal cal = rs485Cal;
+    portEXIT_CRITICAL(&rs485Mux);
+    const Rs485Def& d = RS485_DEFS[s.type];
+    DynamicJsonDocument doc(1536);
+    doc["ok"]    = true;
+    doc["type"]  = d.id;
+    doc["baud"]  = d.baud;
+    doc["valid"] = s.valid;
+    doc["error"] = s.error;
+    JsonObject vals = doc.createNestedObject("values");
+    rs485AddReadings(vals, s);
+    vals.remove("sensor_type");
+    JsonObject c = doc.createNestedObject("cal");
+    if (s.type == RS485_LEVEL) {
+      c["level_empty_cm"] = cal.levelEmptyCm;
+      c["level_full_cm"]  = cal.levelFullCm;
+      if (!isnan(s.levelCm)) doc["level_cm"] = s.levelCm;
+      doc["level_raw"]      = s.levelRaw;
+      doc["level_unit"]     = s.levelUnit;
+      doc["level_decimals"] = s.levelDecimals;
+    } else {
+      for (uint8_t i = 0; i < RS485_MAX_FIELDS && d.fields[i].key; i++)
+        c[d.fields[i].key] = cal.offset[s.type][i];
+    }
+    String out; serializeJson(doc, out);
+    r->send(200, "application/json", out);
+  });
+
+  server.on("/api/rs485/type", HTTP_POST, [](AsyncWebServerRequest *r){
+    if (!requireAuthOr401(r)) return;
+    Rs485Type t;
+    if (!r->hasParam("type", true) || !rs485TypeFromStr(r->getParam("type", true)->value().c_str(), t)) {
+      r->send(400, "application/json", "{\"ok\":false,\"error\":\"invalid_type\"}"); return;
+    }
+    rs485SetType(t);
+    oledDirty = true;
+    r->send(200, "application/json", "{\"ok\":true}");
+  });
+
+  // Calibration of the selected sensor. Offsets are added to the raw value;
+  // the level probe takes level_empty_cm / level_full_cm instead.
+  server.on("/api/rs485/cal", HTTP_POST, [](AsyncWebServerRequest *r){
+    if (!requireAuthOr401(r)) return;
+    portENTER_CRITICAL(&rs485Mux);
+    Rs485Cal cal = rs485Cal;
+    const Rs485Type t = rs485Type;
+    portEXIT_CRITICAL(&rs485Mux);
+    const Rs485Def& d = RS485_DEFS[t];
+    bool changed = false, bad = false;
+    auto take = [&](const char* key, float& dst) {
+      if (!r->hasParam(key, true)) return;
+      const String s = r->getParam(key, true)->value();
+      char* end = nullptr;
+      const float v = strtof(s.c_str(), &end);
+      if (end == s.c_str() || *end || !isfinite(v) || fabsf(v) > 100000.0f) { bad = true; return; }
+      dst = v; changed = true;
+    };
+    if (t == RS485_LEVEL) {
+      take("level_empty_cm", cal.levelEmptyCm);
+      take("level_full_cm",  cal.levelFullCm);
+      if (!(cal.levelFullCm > cal.levelEmptyCm)) bad = true;
+    } else {
+      for (uint8_t i = 0; i < RS485_MAX_FIELDS && d.fields[i].key; i++)
+        take(d.fields[i].key, cal.offset[t][i]);
+    }
+    if (bad || !changed) {
+      r->send(400, "application/json", bad ? "{\"ok\":false,\"error\":\"invalid value\"}"
+                                           : "{\"ok\":false,\"error\":\"no calibration params provided\"}");
+      return;
+    }
+    Preferences p;
+    p.begin("rs485", false);
+    if (t == RS485_LEVEL) {
+      p.putFloat("lv_e", cal.levelEmptyCm);
+      p.putFloat("lv_f", cal.levelFullCm);
+    } else {
+      for (uint8_t i = 0; i < RS485_MAX_FIELDS && d.fields[i].key; i++)
+        if (d.fields[i].nvs) p.putFloat(d.fields[i].nvs, cal.offset[t][i]);
+    }
+    p.end();
+    portENTER_CRITICAL(&rs485Mux);
+    rs485Cal = cal;
+    portEXIT_CRITICAL(&rs485Mux);
+    r->send(200, "application/json", "{\"ok\":true}");
+  });
+
   server.begin();
   Serial.println("[STA] Web server started (Basic Auth ON).");
 }
@@ -1076,6 +1301,10 @@ void setup() {
   Serial.printf("[SENSOR] EC slope=%.3f offset=%.3f  Water vmin=%.3f vmax=%.3f\n",
                 ecSlope, ecOffset, waterVMin, waterVMax);
 
+  rs485Load();
+  Serial.printf("[RS485] Sensor: %s\n", RS485_DEFS[rs485Type].id);
+  xTaskCreatePinnedToCore(rs485Task, "rs485", 4096, nullptr, 1, nullptr, 1);
+
   // Init DS18B20
   tempSensor.setWaitForConversion(false);
   tempSensor.begin();
@@ -1168,7 +1397,7 @@ void loop() {
   // OLED page cycling
   if (oledOk && (now - oledPageAt) >= OLED_PAGE_MS) {
     oledPageAt = now;
-    oledPage   = (oledPage + 1) % 2;
+    oledPage   = (oledPage + 1) % (rs485Snapshot().type == RS485_NONE ? 2 : 3);
     oledDirty  = true;
   }
 
