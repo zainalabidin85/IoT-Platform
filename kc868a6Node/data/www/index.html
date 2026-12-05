@@ -164,6 +164,16 @@
   </div>
 
   <div class="section-title">Sensors</div>
+  <div class="cal-card" style="margin-bottom:18px">
+    <h3>Analog inputs</h3>
+    <p style="font-size:13px;color:#86868b;margin:4px 0 12px">Turn off an input that has nothing wired to it, e.g. when EC comes from an RS485 sensor. It is then not sent to the dashboard.</p>
+    <label style="display:flex;align-items:center;gap:10px;font-size:14px;margin-bottom:8px;cursor:pointer">
+      <input type="checkbox" id="enEC" style="width:18px;height:18px"> EC sensor (A1)
+    </label>
+    <label style="display:flex;align-items:center;gap:10px;font-size:14px;cursor:pointer">
+      <input type="checkbox" id="enWater" style="width:18px;height:18px"> Water level sensor (A2)
+    </label>
+  </div>
   <div class="sensor-grid">
 
     <div class="sensor-card">
@@ -176,7 +186,7 @@
       </div>
     </div>
 
-    <div class="sensor-card">
+    <div class="sensor-card" id="cardEC">
       <div class="sensor-icon">Electrical Conductivity</div>
       <div class="sensor-label">EC</div>
       <div class="sensor-value" id="sEC">—</div>
@@ -186,7 +196,7 @@
       </div>
     </div>
 
-    <div class="sensor-card">
+    <div class="sensor-card" id="cardWater">
       <div class="sensor-icon">Water Level</div>
       <div class="sensor-label">Water Level</div>
       <div class="sensor-value" id="sWater">—</div>
@@ -228,7 +238,7 @@
   <div class="cal-grid">
 
     <!-- ===== EC Wizard ===== -->
-    <div class="cal-card">
+    <div class="cal-card" id="calEC">
       <h3>EC Two-Point Calibration</h3>
 
       <!-- Step dots -->
@@ -307,7 +317,7 @@
     </div>
 
     <!-- ===== Water Level Wizard ===== -->
-    <div class="cal-card">
+    <div class="cal-card" id="calWater">
       <h3>Water Level Calibration</h3>
 
       <!-- Step dots -->
@@ -453,7 +463,34 @@
   }
 
   // ---- Sensor cards ----
+  // Hide the card and calibration wizard of a switched-off analog input.
+  function applyEnabled(d) {
+    if (d.ec_enabled === undefined) return;
+    const ec = !!d.ec_enabled, water = !!d.water_enabled;
+    const sw = (id, on) => { const el = document.getElementById(id); if (document.activeElement !== el) el.checked = on; };
+    sw('enEC', ec); sw('enWater', water);
+    document.getElementById('cardEC').style.display    = ec    ? '' : 'none';
+    document.getElementById('calEC').style.display     = ec    ? '' : 'none';
+    document.getElementById('cardWater').style.display = water ? '' : 'none';
+    document.getElementById('calWater').style.display  = water ? '' : 'none';
+  }
+
+  async function setEnabled(key, el) {
+    try {
+      const r = await fetch('/api/sensors/enable', { method:'POST',
+        headers:{'Content-Type':'application/x-www-form-urlencoded'},
+        body:new URLSearchParams({ [key]: el.checked ? '1' : '0' }).toString() });
+      const d = await r.json();
+      if (d.ok) showToast((key === 'ec' ? 'EC' : 'Water level') + ' input ' + (el.checked ? 'on' : 'off'));
+      else { el.checked = !el.checked; showToast(d.error || 'Could not save'); }
+    } catch(e) { el.checked = !el.checked; showToast('Request failed'); }
+    fetchSensors();
+  }
+  document.getElementById('enEC').addEventListener('change', e => setEnabled('ec', e.target));
+  document.getElementById('enWater').addEventListener('change', e => setEnabled('water', e.target));
+
   function updateSensors(d) {
+    applyEnabled(d);
     // Temperature (range 0–60°C for bar)
     if (d.temperature !== undefined) {
       const t = parseFloat(d.temperature);
