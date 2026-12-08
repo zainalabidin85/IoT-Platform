@@ -169,7 +169,7 @@ Preferences prefs;
 
 static const char* PLATFORM_API_URL = "https://api-iot.unitani.com";
 static const char* NODE_TYPE        = "kc868a6Node";
-static const char* FW_VERSION       = "1.1.1";
+static const char* FW_VERSION       = "1.1.3";
 static String       _otaTopic;
 static String        pendingOtaUrl;   // set from MQTT callback, consumed in loop()
 
@@ -353,6 +353,9 @@ static void rs485Load() {
   const float e = p.getFloat("lv_e", rs485Cal.levelEmptyCm);
   const float f = p.getFloat("lv_f", rs485Cal.levelFullCm);
   if (f > e) { rs485Cal.levelEmptyCm = e; rs485Cal.levelFullCm = f; }
+  rs485Cal.ecRange44k = p.getUChar("ec_rng", 0) == 1;
+  const float g = p.getFloat("ec_gain", 1.0f);
+  rs485Cal.ecGain = (isfinite(g) && g >= 0.01f && g <= 100.0f) ? g : 1.0f;
   p.end();
   rs485Last.type = rs485Type;
 }
@@ -532,17 +535,26 @@ static void updateOLED() {
     // Page 2 — RS485 sensor (only shown when one is selected)
     const Rs485Reading s = rs485Snapshot();
     const Rs485Def& d = RS485_DEFS[s.type];
-    if (!s.valid) {
+    uint8_t n = 0;
+    while (n < RS485_MAX_FIELDS && d.fields[n].key) n++;
+    uint8_t row = 0;
+    if (!s.valid || n < 3) {            // title row when there is room
       display.setCursor(0, 33);
-      display.printf("RS485 %s: no data", d.id);
+      display.printf("RS485 %s", d.name);
+      row = 1;
+    }
+    if (!s.valid) {
       display.setCursor(0, 43);
-      display.printf("Error 0x%02X", s.error);
+      display.print("No reading");
+      if (s.error) { display.setCursor(0, 53); display.printf("Error 0x%02X", s.error); }
     } else {
-      for (uint8_t i = 0; i < RS485_MAX_FIELDS && d.fields[i].key; i++) {
-        display.setCursor(0, 33 + i * 10);
-        String name = d.fields[i].key;
-        if (name.length() > 13) name = name.substring(0, 13);
-        display.print(name + " " + String(s.v[i], (unsigned int)d.fields[i].decimals));
+      // Same layout as the analog page: label padded to 6, value, unit.
+      char buf[24];
+      for (uint8_t i = 0; i < n; i++, row++) {
+        const Rs485Field& f = d.fields[i];
+        display.setCursor(0, 33 + row * 10);
+        snprintf(buf, sizeof(buf), "%-6s%.*f %s", f.label, (int)f.decimals, s.v[i], f.unit);
+        display.print(buf);
       }
     }
   } else {
@@ -703,6 +715,14 @@ static bool handleRelaySetTopic(const String& topic, const String& payload) {
   return true;
 }
 
+// Parses "a.b.c" into one comparable number; false if it is not that form.
+static bool fwVersionNum(const char* v, uint32_t& out) {
+  unsigned a, b, c; char tail;
+  if (!v || sscanf(v, "%u.%u.%u%c", &a, &b, &c, &tail) != 3 || a > 255 || b > 255 || c > 255) return false;
+  out = (a << 16) | (b << 8) | c;
+  return true;
+}
+
 static void mqttOnMessage(const String& topic, const String& msg) {
   Serial.printf("[MQTT] RX %s = %s\n", topic.c_str(), msg.c_str());
   if (handleRelaySetTopic(topic, msg)) return;
@@ -711,7 +731,12 @@ static void mqttOnMessage(const String& topic, const String& msg) {
     if (deserializeJson(doc, msg) == DeserializationError::Ok) {
       const char* ver = doc["version"];
       const char* url = doc["url"];
-      if (url && ver && String(ver) != FW_VERSION) {
+      uint32_t want = 0, have = 0;
+      // Only install a newer version: OTA commands are retained, so a stale
+      // command for an older version must not downgrade a USB-flashed board.
+      if (url && ver && fwVersionNum(ver, want) && fwVersionNum(FW_VERSION, have) && want <= have) {
+        Serial.printf("[OTA] Ignoring fw %s (have %s, not newer)\n", ver, FW_VERSION);
+      } else if (url && ver && String(ver) != FW_VERSION) {
         Serial.printf("[OTA] New fw %s (have %s) — queued for main loop\n", ver, FW_VERSION);
         // Don't block here: this callback runs on the esp_mqtt_client task,
         // which has a small stack unsuited to a long TLS download + flash
@@ -1157,6 +1182,11 @@ static void setupRoutes_STA() {
       for (uint8_t i = 0; i < RS485_MAX_FIELDS && d.fields[i].key; i++)
         c[d.fields[i].key] = cal.offset[s.type][i];
     }
+    if (s.type == RS485_EC) {
+      doc["ec_range"] = cal.ecRange44k ? 44000 : 4400;
+      doc["ec_gain"]  = cal.ecGain;
+      if (s.valid) { doc["ec_cal_reg"] = s.ecCalReg; doc["ec_raw"] = serialized(String(s.ecRaw, 4)); }
+    }
     String out; serializeJson(doc, out);
     r->send(200, "application/json", out);
   });
@@ -1169,6 +1199,24 @@ static void setupRoutes_STA() {
     }
     rs485SetType(t);
     oledDirty = true;
+    r->send(200, "application/json", "{\"ok\":true}");
+  });
+
+  // CWT-BL EC range: range=4400 (also 0-440: value is raw/10) or 44000 (raw).
+  server.on("/api/rs485/ec_range", HTTP_POST, [](AsyncWebServerRequest *r){
+    if (!requireAuthOr401(r)) return;
+    const String v = r->hasParam("range", true) ? r->getParam("range", true)->value() : "";
+    if (v != "4400" && v != "44000") {
+      r->send(400, "application/json", "{\"ok\":false,\"error\":\"range must be 4400 or 44000\"}"); return;
+    }
+    const bool k44 = v == "44000";
+    Preferences p;
+    p.begin("rs485", false);
+    p.putUChar("ec_rng", k44 ? 1 : 0);
+    p.end();
+    portENTER_CRITICAL(&rs485Mux);
+    rs485Cal.ecRange44k = k44;
+    portEXIT_CRITICAL(&rs485Mux);
     r->send(200, "application/json", "{\"ok\":true}");
   });
 
@@ -1197,6 +1245,10 @@ static void setupRoutes_STA() {
     } else {
       for (uint8_t i = 0; i < RS485_MAX_FIELDS && d.fields[i].key; i++)
         take(d.fields[i].key, cal.offset[t][i]);
+      if (t == RS485_EC) {
+        take("ec_gain", cal.ecGain);
+        if (!(cal.ecGain >= 0.01f && cal.ecGain <= 100.0f)) bad = true;
+      }
     }
     if (bad || !changed) {
       r->send(400, "application/json", bad ? "{\"ok\":false,\"error\":\"invalid value\"}"
@@ -1211,6 +1263,7 @@ static void setupRoutes_STA() {
     } else {
       for (uint8_t i = 0; i < RS485_MAX_FIELDS && d.fields[i].key; i++)
         if (d.fields[i].nvs) p.putFloat(d.fields[i].nvs, cal.offset[t][i]);
+      if (t == RS485_EC) p.putFloat("ec_gain", cal.ecGain);
     }
     p.end();
     portENTER_CRITICAL(&rs485Mux);

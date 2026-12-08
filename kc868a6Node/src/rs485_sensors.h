@@ -23,10 +23,13 @@ struct Rs485Field {
   float       scale;
   bool        isSigned;
   uint8_t     decimals;
+  const char* label;     // short OLED label, e.g. "EC:"
+  const char* unit;      // OLED unit, "" for none
 };
 
 struct Rs485Def {
   const char* id;
+  const char* name;      // short OLED title
   uint32_t    baud;
   uint16_t    startReg;
   uint8_t     regCount;
@@ -34,38 +37,42 @@ struct Rs485Def {
 };
 
 static const Rs485Def RS485_DEFS[RS485_TYPE_COUNT] = {
-  { "none", 4800, 0x0000, 0, {} },
+  { "none", "None", 4800, 0x0000, 0, {} },
   // CWT-TH03S-H
-  { "th", 4800, 0x0000, 2, {
-      { "humidity_percent", "o_hum", 0, 0.1f, false, 1 },
-      { "temp_c",           "o_tmp", 1, 0.1f, true,  1 } } },
+  { "th", "Temp+Hum", 4800, 0x0000, 2, {
+      { "humidity_percent", "o_hum", 0, 0.1f, false, 1, "Hum:", "%" },
+      { "temp_c",           "o_tmp", 1, 0.1f, true,  1, "Temp:", "C" } } },
   // CWT CO2 + temperature + humidity
-  { "co2", 4800, 0x0000, 3, {
-      { "co2_humidity_percent", "o_co2h", 0, 0.1f, false, 1 },
-      { "co2_temp_c",           "o_co2t", 1, 0.1f, true,  1 },
-      { "co2_ppm",              "o_co2",  2, 1.0f, false, 0 } } },
-  // CWT-BL EC/TDS: register 0 is the calibration solution, unused here
-  { "ec", 9600, 0x0000, 2, {
-      { "ec_tds_value", "o_ec", 1, 0.1f, false, 1 } } },
+  { "co2", "CO2", 4800, 0x0000, 3, {
+      { "co2_humidity_percent", "o_co2h", 0, 0.1f, false, 1, "Hum:", "%" },
+      { "co2_temp_c",           "o_co2t", 1, 0.1f, true,  1, "Temp:", "C" },
+      { "co2_ppm",              "o_co2",  2, 1.0f, false, 0, "CO2:", "ppm" } } },
+  // CWT-BL EC/TDS, reported in mS/cm (farmers know mS/cm). Register 0 holds
+  // the calibration value. Register 1 is µS/cm x10 on the 0-440 and 0-4400
+  // ranges but µS/cm x1 on the 0-44000 range (manual): see Rs485Cal::ecRange44k.
+  { "ec", "EC", 9600, 0x0000, 2, {
+      { "ec_tds_value", "o_ec", 1, 0.0001f, false, 3, "EC:", "mS/cm" } } },
   // CWT-BL pH
-  { "ph", 9600, 0x0000, 2, {
-      { "ph_temp_c", "o_pht", 0, 0.1f, true,  1 },
-      { "ph_value",  "o_ph",  1, 0.1f, false, 2 } } },
+  { "ph", "pH", 9600, 0x0000, 2, {
+      { "ph_temp_c", "o_pht", 0, 0.1f, true,  1, "Temp:", "C" },
+      { "ph_value",  "o_ph",  1, 0.1f, false, 2, "pH:", "" } } },
   // RS-NPK-N01-TR, mg/kg
-  { "npk", 4800, 0x001E, 3, {
-      { "npk_n", "o_n", 0, 1.0f, false, 0 },
-      { "npk_p", "o_p", 1, 1.0f, false, 0 },
-      { "npk_k", "o_k", 2, 1.0f, false, 0 } } },
+  { "npk", "Soil NPK", 4800, 0x001E, 3, {
+      { "npk_n", "o_n", 0, 1.0f, false, 0, "N:", "mg/kg" },
+      { "npk_p", "o_p", 1, 1.0f, false, 0, "P:", "mg/kg" },
+      { "npk_k", "o_k", 2, 1.0f, false, 0, "K:", "mg/kg" } } },
   // Hydrostatic level: 0x0002 unit, 0x0003 decimals, 0x0004 reading (int16).
   // ASSUMED generic map, as in rs485Node: not confirmed on hardware.
-  { "level", 9600, 0x0002, 3, {
-      { "level_percent", nullptr, 2, 1.0f, true, 1 } } },
+  { "level", "Water level", 9600, 0x0002, 3, {
+      { "level_percent", nullptr, 2, 1.0f, true, 1, "Level:", "%" } } },
 };
 
 struct Rs485Cal {
   float offset[RS485_TYPE_COUNT][RS485_MAX_FIELDS] = {};
   float levelEmptyCm = 0.0f;     // reads as 0 %
   float levelFullCm  = 200.0f;   // reads as 100 % (2 m probe)
+  bool  ecRange44k   = false;    // CWT-BL EC 0-44000 µS/cm model: raw is µS/cm, not x10
+  float ecGain       = 1.0f;     // EC two-solution calibration: v = raw * gain + offset
 };
 
 struct Rs485Reading {
@@ -76,6 +83,8 @@ struct Rs485Reading {
   float     levelCm = NAN;
   uint16_t  levelUnit = 0, levelDecimals = 0;
   int16_t   levelRaw = 0;
+  uint16_t  ecCalReg = 0;        // EC register 0, raw (seems to be temperature x10)
+  float     ecRaw    = NAN;      // EC in mS/cm before gain and offset (for calibrating)
 };
 
 static inline bool rs485TypeFromStr(const char* s, Rs485Type& out) {
@@ -113,8 +122,15 @@ static inline bool rs485Decode(Rs485Type t, const uint16_t* regs, const Rs485Cal
   const Rs485Def& d = RS485_DEFS[t];
   for (uint8_t i = 0; i < RS485_MAX_FIELDS && d.fields[i].key; i++) {
     const Rs485Field& f = d.fields[i];
-    const float raw = f.isSigned ? (float)(int16_t)regs[f.reg] : (float)regs[f.reg];
-    out.v[i] = raw * f.scale + cal.offset[t][i];
+    const float raw   = f.isSigned ? (float)(int16_t)regs[f.reg] : (float)regs[f.reg];
+    const float scale = (t == RS485_EC && cal.ecRange44k) ? 0.001f : f.scale;
+    if (t == RS485_EC) {
+      out.ecRaw = raw * scale;
+      out.v[i]  = out.ecRaw * cal.ecGain + cal.offset[t][i];
+    } else {
+      out.v[i] = raw * scale + cal.offset[t][i];
+    }
   }
+  if (t == RS485_EC) out.ecCalReg = regs[0];
   return out.valid = true;
 }

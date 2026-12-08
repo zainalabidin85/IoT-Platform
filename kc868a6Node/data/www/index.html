@@ -804,7 +804,7 @@
   const RS_FIELDS = {
     humidity_percent:['Humidity','%'], temp_c:['Temperature','°C'],
     co2_humidity_percent:['Humidity','%'], co2_temp_c:['Temperature','°C'], co2_ppm:['CO2','ppm'],
-    ec_tds_value:['EC / TDS',''], ph_temp_c:['Probe temperature','°C'], ph_value:['pH',''],
+    ec_tds_value:['EC / TDS','mS/cm'], ph_temp_c:['Probe temperature','°C'], ph_value:['pH',''],
     npk_n:['Nitrogen','mg/kg'], npk_p:['Phosphorus','mg/kg'], npk_k:['Potassium','mg/kg'],
     level_percent:['Water level','%'], level_empty_cm:['Empty level (0 %)','cm'], level_full_cm:['Full level (100 %)','cm']
   };
@@ -834,12 +834,72 @@
        <div class="sensor-value" id="rs_${k}">—</div><div class="sensor-unit">${RS_FIELDS[k][1]}</div></div>`).join('');
     const keys = Object.keys(d.cal || {});
     const level = d.type === 'level';
-    document.getElementById('rsCal').innerHTML = !keys.length ? '' :
+    const ecRange = d.type !== 'ec' ? '' :
+      `<div class="cal-field" style="margin-top:16px"><label for="rsEcRange">Transmitter range (on its label)</label>
+       <select id="rsEcRange" onchange="rsSetEcRange(this.value)" style="width:100%;padding:10px 12px;font-size:14px;border-radius:10px;border:1px solid #d2d2d7;background:white">
+         <option value="4400"${d.ec_range === 44000 ? '' : ' selected'}>0–440 or 0–4400 µS/cm</option>
+         <option value="44000"${d.ec_range === 44000 ? ' selected' : ''}>0–44000 µS/cm</option>
+       </select></div>
+       <p style="font-size:13px;color:#86868b;margin:4px 0 0">Calibration value stored in the transmitter (register 0, raw): <b id="rsEcCalReg">—</b></p>`;
+    if (d.type === 'ec') { document.getElementById('rsCal').innerHTML = ecRange + rsEcCalHtml(d); return; }
+    document.getElementById('rsCal').innerHTML = ecRange + (!keys.length ? '' :
       `<h3 style="margin-top:18px">${level ? 'Level calibration' : 'Calibration offset (added to the reading)'}</h3>` +
       keys.map(k => `<div class="cal-field"><label for="rc_${k}">${RS_FIELDS[k][0]} ${RS_FIELDS[k][1]}</label>
         <input type="number" step="any" id="rc_${k}" value="${d.cal[k]}"></div>` +
         (level ? `<button class="btn-capture" onclick="rsCapture('${k}')">Use current level</button>` : '')).join('') +
-      '<div class="wiz-nav"><button class="btn-save" onclick="rsSave()">Save</button></div>';
+      '<div class="wiz-nav"><button class="btn-save" onclick="rsSave()">Save</button></div>');
+  }
+
+  // EC: two-solution calibration. Reading = raw * gain + offset, where raw is
+  // the transmitter value in mS/cm before calibration (d.ec_raw).
+  let rsEcRaw = null;
+  function rsEcCalHtml(d) {
+    const sol = n => `<div class="cal-field"><label for="rsEcK${n}">Solution ${n}: known EC (mS/cm)</label>
+        <input type="number" step="any" min="0" id="rsEcK${n}" placeholder="${n === 1 ? 'e.g. 1.413' : 'e.g. 12.88'}"></div>
+      <button class="btn-capture" onclick="rsEcCapture(${n})">Capture reading in solution ${n}</button>
+      <p style="font-size:13px;color:#86868b;margin:-4px 0 12px">Captured: <b id="rsEcM${n}">—</b> mS/cm</p>`;
+    return `<h3 style="margin-top:18px">EC calibration (two solutions)</h3>
+      <p style="font-size:13px;color:#86868b;margin:4px 0 12px">Put the probe in solution 1, wait until the reading is steady, enter its EC and capture. Rinse, then do the same with solution 2. Use two solutions far apart.</p>
+      <p style="font-size:13px;color:#86868b;margin:0 0 12px">Uncalibrated reading now: <b id="rsEcRaw">—</b> mS/cm<br>
+      Current calibration: gain <b>${(+d.ec_gain).toFixed(4)}</b>, offset <b>${(+(d.cal || {}).ec_tds_value || 0).toFixed(4)}</b> mS/cm</p>
+      ${sol(1)}${sol(2)}
+      <div class="wiz-nav"><button class="btn-save" onclick="rsEcSave()">Save calibration</button>
+      <button class="btn-back" onclick="rsEcReset()">Reset</button></div>`;
+  }
+
+  function rsEcCapture(n) {
+    if (rsEcRaw === null) { rsError('No reading from the sensor yet.'); return; }
+    document.getElementById('rsEcM' + n).textContent = rsEcRaw.toFixed(4);
+    rsError('');
+  }
+
+  async function rsEcPostCal(gain, offset) {
+    try {
+      const d = await rsPost('/api/rs485/cal', { ec_gain: gain, ec_tds_value: offset });
+      if (d.ok) { rsError(''); showToast('EC calibration saved'); rsShown = null; fetchRs485(); }
+      else rsError(d.error === 'invalid value' ? 'Calibration out of range. Check the solutions and readings.' : (d.error || 'Save failed.'));
+    } catch(e) { rsError('Request failed.'); }
+  }
+
+  function rsEcSave() {
+    const k1 = parseFloat(document.getElementById('rsEcK1').value), k2 = parseFloat(document.getElementById('rsEcK2').value);
+    const m1 = parseFloat(document.getElementById('rsEcM1').textContent), m2 = parseFloat(document.getElementById('rsEcM2').textContent);
+    if ([k1, k2].some(v => !isFinite(v) || v < 0)) { rsError('Enter the known EC of both solutions.'); return; }
+    if ([m1, m2].some(v => !isFinite(v))) { rsError('Capture a reading in both solutions.'); return; }
+    if (Math.abs(m2 - m1) < 0.01 || Math.abs(k2 - k1) < 0.01) { rsError('The two solutions are too close. Use two solutions far apart.'); return; }
+    const gain = (k2 - k1) / (m2 - m1), offset = k1 - gain * m1;
+    if (!(gain >= 0.01 && gain <= 100)) { rsError('Gain ' + gain.toFixed(3) + ' is out of range. Check the readings.'); return; }
+    rsEcPostCal(gain.toFixed(6), offset.toFixed(6));
+  }
+
+  function rsEcReset() { rsEcPostCal(1, 0); }
+  window.rsEcCapture = rsEcCapture; window.rsEcSave = rsEcSave; window.rsEcReset = rsEcReset;
+
+  async function rsSetEcRange(range) {
+    try {
+      const d = await rsPost('/api/rs485/ec_range', { range });
+      if (d.ok) { rsError(''); showToast('EC range saved'); } else rsError(d.error || 'Save failed.');
+    } catch(e) { rsError('Request failed.'); }
   }
 
   async function fetchRs485() {
@@ -848,6 +908,11 @@
       if (!d.ok) return;
       if (d.type !== rsShown) rsBuild(d);
       rsLevelCm = d.level_cm === undefined ? null : d.level_cm;
+      if (d.type === 'ec') {
+        setText('rsEcCalReg', d.ec_cal_reg === undefined ? '—' : d.ec_cal_reg);
+        rsEcRaw = d.ec_raw === undefined ? null : +d.ec_raw;
+        setText('rsEcRaw', rsEcRaw === null ? '—' : rsEcRaw.toFixed(4));
+      }
       (RS_TYPES[d.type] || []).forEach(k =>
         setText('rs_' + k, d.values[k] === undefined ? '—' : d.values[k]));
       const b = document.getElementById('rsStatus');
@@ -873,7 +938,7 @@
     if (rsLevelCm === null) { rsError('No level reading yet.'); return; }
     document.getElementById('rc_' + key).value = rsLevelCm.toFixed(1);
   }
-  window.rsSave = rsSave; window.rsCapture = rsCapture;
+  window.rsSave = rsSave; window.rsCapture = rsCapture; window.rsSetEcRange = rsSetEcRange;
 
   document.getElementById('rsType').addEventListener('change', async e => {
     try {
