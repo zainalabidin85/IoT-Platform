@@ -48,6 +48,7 @@ class RS485NodeUI {
                 this.updateStatusBar(status);
                 this.updateSensorSelector(data.sensor_type);
                 this.updateSensors(data);
+                tpUpdateRaw(data);
             } catch (error) {
                 console.error('Live update failed:', error);
             }
@@ -280,11 +281,98 @@ async function loadOffsets() {
             const el = document.getElementById(elId);
             if (el) el.value = cfg[key] ?? 0;
         }
+        tpBuild(cfg);
     } catch (e) {
         msgEl.textContent = 'Failed to load offsets: ' + e.message;
         msgEl.className = 'wizard-msg err';
     }
 }
+
+// ---- Two-solution calibration (EC and pH) ----
+// Reading = raw * gain + offset. raw is the sensor value before calibration
+// (ec_raw / ph_raw from /api/data). Capture raw in two solutions of known
+// value; gain and offset follow from the two points.
+const TP = {
+    ec: { box: 'tpEc', raw: 'ec_raw', gain: 'ec_gain', off: 'ec_tds_value', offInput: 'offEcTds',
+          title: 'EC calibration (two solutions)', what: 'solution', ex1: 'e.g. 1413', ex2: 'e.g. 12880' },
+    ph: { box: 'tpPh', raw: 'ph_raw', gain: 'ph_gain', off: 'ph_value', offInput: 'offPhValue',
+          title: 'pH calibration (two buffers)', what: 'buffer', ex1: 'e.g. 7.00', ex2: 'e.g. 4.00' },
+};
+const tpRaw = { ec: null, ph: null };
+
+function tpBuild(cfg) {
+    for (const [kind, t] of Object.entries(TP)) {
+        const box = document.getElementById(t.box);
+        if (!box) continue;
+        const sol = n => `
+            <div class="setting-row"><label>${t.what[0].toUpperCase() + t.what.slice(1)} ${n}: known value</label>
+              <input type="number" step="any" id="tp_${kind}_k${n}" placeholder="${n === 1 ? t.ex1 : t.ex2}"></div>
+            <div class="setting-row"><label>Captured reading: <b id="tp_${kind}_m${n}">--</b></label>
+              <button type="button" class="use-current" onclick="tpCapture('${kind}', ${n})">Capture</button></div>`;
+        box.innerHTML = `
+            <h3 style="font-size:15px; margin:18px 0 6px;">${t.title}</h3>
+            <p style="font-size:12px; color:#86868b; margin:0 0 10px;">Put the probe in ${t.what} 1, wait until the reading is steady, enter its value and tap Capture. Rinse, then do the same with ${t.what} 2. Use two ${t.what}s far apart.</p>
+            <p style="font-size:12px; color:#86868b; margin:0 0 10px;">Uncalibrated reading now: <b id="tp_${kind}_raw">--</b><br>
+              Current calibration: gain <b>${(+(cfg[t.gain] ?? 1)).toFixed(4)}</b>, offset <b>${(+(cfg[t.off] ?? 0)).toFixed(4)}</b></p>
+            ${sol(1)}${sol(2)}
+            <button class="save-button" onclick="tpSave('${kind}')">Save two-${t.what} calibration</button>
+            <button class="save-button" style="background:#e5e5ea; color:#1d1d1f; margin-top:8px;" onclick="tpReset('${kind}')">Reset calibration</button>`;
+    }
+}
+
+function tpUpdateRaw(data) {
+    for (const [kind, t] of Object.entries(TP)) {
+        const v = data[t.raw];
+        tpRaw[kind] = (typeof v === 'number' && isFinite(v)) ? v : null;
+        const el = document.getElementById(`tp_${kind}_raw`);
+        if (el) el.textContent = tpRaw[kind] === null ? '--' : tpRaw[kind].toFixed(2);
+    }
+}
+
+function tpMsg(text, ok) {
+    const msgEl = document.getElementById('offsetMsg');
+    msgEl.textContent = text;
+    msgEl.className = 'wizard-msg ' + (ok ? 'ok' : 'err');
+}
+
+function tpCapture(kind, n) {
+    if (tpRaw[kind] === null) { tpMsg('No reading from the sensor yet.', false); return; }
+    document.getElementById(`tp_${kind}_m${n}`).textContent = tpRaw[kind].toFixed(2);
+    tpMsg(`Captured reading ${n}.`, true);
+}
+
+async function tpPost(kind, gain, offset) {
+    const t = TP[kind];
+    try {
+        const r = await fetch('/api/settings/offsets', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ [t.gain]: gain, [t.off]: offset })
+        });
+        const j = await r.json();
+        if (!j.ok) throw new Error(j.err || 'failed');
+        tpMsg('✓ Calibration saved', true);
+        loadOffsets();
+    } catch (e) {
+        tpMsg('Error: ' + e.message, false);
+    }
+}
+
+function tpSave(kind) {
+    const k1 = parseFloat(document.getElementById(`tp_${kind}_k1`).value);
+    const k2 = parseFloat(document.getElementById(`tp_${kind}_k2`).value);
+    const m1 = parseFloat(document.getElementById(`tp_${kind}_m1`).textContent);
+    const m2 = parseFloat(document.getElementById(`tp_${kind}_m2`).textContent);
+    if (![k1, k2].every(isFinite)) { tpMsg('Enter the known value of both solutions.', false); return; }
+    if (![m1, m2].every(isFinite)) { tpMsg('Capture a reading in both solutions.', false); return; }
+    if (Math.abs(m2 - m1) < 0.05 || Math.abs(k2 - k1) < 0.05) { tpMsg('The two solutions are too close. Use two far apart.', false); return; }
+    const gain = (k2 - k1) / (m2 - m1);
+    const offset = k1 - gain * m1;
+    if (!(gain >= 0.01 && gain <= 100)) { tpMsg('Gain ' + gain.toFixed(3) + ' is out of range. Check the readings.', false); return; }
+    tpPost(kind, +gain.toFixed(6), +offset.toFixed(6));
+}
+
+function tpReset(kind) { tpPost(kind, 1, 0); }
 
 async function saveOffsets() {
     const group = OFFSET_GROUPS[currentSensorType] || OFFSET_GROUPS.th;
