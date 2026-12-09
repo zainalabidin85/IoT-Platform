@@ -9,7 +9,7 @@
  *  - RS485 RX:    GPIO16
  *  - RS485 TX:    GPIO17
  *  - RS485 DE/RE: GPIO4
- *  - BOOT BTN:    GPIO0  (hold at power-up → force AP mode)
+ *  - BOOT BTN:    GPIO0  (hold 5 s while running → full factory reset → AP mode)
  **************************************************************/
 
 #include <Arduino.h>
@@ -233,7 +233,7 @@ static const char*  FS_ROOT  = "/www";
 static const byte   DNS_PORT = 53;
 
 // ── Constants ──────────────────────────────────────────────────
-static const char* FW_VERSION       = "1.0.6";
+static const char* FW_VERSION       = "1.0.7";
 static const char* PLATFORM_API_URL = "https://api-iot.unitani.com";
 static const char* NODE_TYPE        = "esp32NPKv2Node";  // must match platform node_type
 
@@ -243,6 +243,7 @@ static const char* BASIC_PASS   = "npknode";
 
 static const uint32_t READ_INTERVAL    = 2000;
 static const uint32_t PUBLISH_INTERVAL = 30000;
+static const uint32_t FACTORY_RESET_HOLD_MS = 5000;  // BOOT held this long at runtime
 
 // ── Web / DNS ──────────────────────────────────────────────────
 AsyncWebServer server(80);
@@ -660,6 +661,30 @@ static inline bool requireAuth(AsyncWebServerRequest* r) {
 }
 
 // =============================================================
+//  Factory reset (web Settings page or BOOT button held 5 s)
+// =============================================================
+static void factoryReset() {
+  Serial.println("[RESET] Factory reset: clearing WiFi/MQTT/offsets/provisioning.");
+  const char* ns[] = {"wifi", "mqtt", "offsets", "prov"};
+  for (auto n : ns) { prefs.begin(n, false); prefs.clear(); prefs.end(); }
+  delay(200);
+  ESP.restart();
+}
+
+static void pollFactoryResetButton() {
+  static uint32_t heldSince = 0;
+  static uint32_t lastLog   = 0;
+  const uint32_t now = millis();
+  if (digitalRead(BOOT_BTN) == LOW) {
+    if (heldSince == 0) { heldSince = now; Serial.println("[BTN] BOOT pressed — hold 5 s to factory reset"); }
+    if (now - lastLog >= 1000) { lastLog = now; Serial.printf("[BTN] held %lu ms\n", (unsigned long)(now - heldSince)); }
+    if (now - heldSince >= FACTORY_RESET_HOLD_MS) factoryReset();
+  } else {
+    heldSince = 0;
+  }
+}
+
+// =============================================================
 //  AP routes
 // =============================================================
 static void setupRoutes_AP() {
@@ -856,11 +881,9 @@ static void setupRoutes_STA() {
   // Factory reset
   server.on("/api/reset", HTTP_POST, [](AsyncWebServerRequest* r){
     if (!requireAuth(r)) return;
-    const char* ns[] = {"wifi", "mqtt", "offsets", "prov"};
-    for (auto n : ns) { prefs.begin(n, false); prefs.clear(); prefs.end(); }
     r->send(200, "text/plain", "Reset done. Rebooting...");
     delay(1000);
-    ESP.restart();
+    factoryReset();
   });
 
   server.begin();
@@ -875,11 +898,8 @@ void setup() {
   delay(200);
   Serial.println("=== NPKv2Node boot ===");
 
-  // Check BOOT button (hold → force AP)
+  // BOOT button: polled in loop(); hold 5 s at runtime → factory reset.
   pinMode(BOOT_BTN, INPUT_PULLUP);
-  delay(100);
-  bool forceAP = (digitalRead(BOOT_BTN) == LOW);
-  if (forceAP) Serial.println("[BOOT] BOOT held → forcing AP mode");
 
   // RS485
   pinMode(DE_RE_PIN, OUTPUT);
@@ -910,9 +930,9 @@ void setup() {
   // power outage), stay in STA mode and let WiFi.setAutoReconnect(true)
   // (set in connectSTA()) keep retrying in the background — never treat a
   // temporarily unreachable router as "unprovisioned" and drop to AP mode.
-  // forceAP (BOOT button held at boot) is the only explicit way to AP mode.
-  bool staConnected = !forceAP && connectSTA(20000);
-  modeNow = (!forceAP && (staConnected || wifiCfg.ssid.length())) ? MODE_STA : MODE_AP;
+  // Factory reset (BOOT held 5 s, or web Settings) is the only way back to AP mode.
+  bool staConnected = connectSTA(20000);
+  modeNow = (staConnected || wifiCfg.ssid.length()) ? MODE_STA : MODE_AP;
 
   if (modeNow == MODE_STA) {
     if (staConnected) {
@@ -929,6 +949,8 @@ void setup() {
 }
 
 void loop() {
+  pollFactoryResetButton();
+
   if (modeNow == MODE_AP) {
     dns.processNextRequest();
     delay(10);
