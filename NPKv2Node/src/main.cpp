@@ -152,7 +152,7 @@ button:hover{opacity:0.85}
   <div class="card" id="cP"><div class="icon">🔴</div><div class="label">Phosphorus</div><div class="val" id="pVal">--</div><div class="unit">mg/kg</div></div>
   <div class="card" id="cK"><div class="icon">🟡</div><div class="label">Potassium</div><div class="val" id="kVal">--</div><div class="unit">mg/kg</div></div>
   <div class="card" id="cPH"><div class="icon">⚗️</div><div class="label">pH</div><div class="val" id="phVal">--</div><div class="unit">&nbsp;</div></div>
-  <div class="card" id="cEC"><div class="icon">⚡</div><div class="label">EC</div><div class="val" id="ecVal">--</div><div class="unit">µS/cm</div></div>
+  <div class="card" id="cEC"><div class="icon">⚡</div><div class="label">EC</div><div class="val" id="ecVal">--</div><div class="unit">mS/cm</div></div>
   <div class="card" id="cM"><div class="icon">💧</div><div class="label">Moisture</div><div class="val" id="mVal">--</div><div class="unit">%</div></div>
   <div class="card" id="cT"><div class="icon">🌡️</div><div class="label">Temperature</div><div class="val" id="tVal">--</div><div class="unit">°C</div></div>
 </div>
@@ -164,7 +164,7 @@ button:hover{opacity:0.85}
       <div class="offset-item"><label>Phosphorus (P)</label><input type="number" step="0.1" name="p" id="in_p" value="0"></div>
       <div class="offset-item"><label>Potassium (K)</label><input type="number" step="0.1" name="k" id="in_k" value="0"></div>
       <div class="offset-item"><label>pH</label><input type="number" step="0.01" name="ph" id="in_ph" value="0"></div>
-      <div class="offset-item"><label>EC</label><input type="number" step="0.1" name="ec" id="in_ec" value="0"></div>
+      <div class="offset-item"><label>EC (mS/cm)</label><input type="number" step="0.01" name="ec" id="in_ec" value="0"></div>
       <div class="offset-item"><label>Moisture</label><input type="number" step="0.1" name="moist" id="in_moist" value="0"></div>
       <div class="offset-item"><label>Temperature</label><input type="number" step="0.1" name="temp" id="in_temp" value="0"></div>
     </div>
@@ -176,16 +176,16 @@ button:hover{opacity:0.85}
 </section>
 <div id="toast">Offsets saved!</div>
 <script>
-function setVal(id, v, cardId) {
+function setVal(id, v, cardId, dp) {
   var el = document.getElementById(id), card = document.getElementById(cardId);
   if (v === null || v === -1) { el.innerText = 'ERR'; card.classList.add('err'); }
-  else { el.innerText = v; card.classList.remove('err'); }
+  else { el.innerText = (dp === undefined) ? v : Number(v).toFixed(dp); card.classList.remove('err'); }
 }
 async function fetchData() {
   try {
     var j = await (await fetch('/api/data')).json();
     setVal('nVal', j.N, 'cN'); setVal('pVal', j.P, 'cP'); setVal('kVal', j.K, 'cK');
-    setVal('phVal', j.pH, 'cPH'); setVal('ecVal', j.EC, 'cEC');
+    setVal('phVal', j.pH, 'cPH'); setVal('ecVal', j.EC, 'cEC', 2);
     setVal('mVal', j.Moist, 'cM'); setVal('tVal', j.Temp, 'cT');
     document.getElementById('dot').className = '';
     document.getElementById('statusTxt').innerText = 'Updated ' + new Date().toLocaleTimeString();
@@ -233,9 +233,9 @@ static const char*  FS_ROOT  = "/www";
 static const byte   DNS_PORT = 53;
 
 // ── Constants ──────────────────────────────────────────────────
-static const char* FW_VERSION       = "1.0.0";
+static const char* FW_VERSION       = "1.0.6";
 static const char* PLATFORM_API_URL = "https://api-iot.unitani.com";
-static const char* NODE_TYPE        = "npknode";
+static const char* NODE_TYPE        = "esp32NPKv2Node";  // must match platform node_type
 
 static const bool  BASIC_AUTH_ON = true;
 static const char* BASIC_USER   = "admin";
@@ -258,6 +258,7 @@ Preferences prefs;
 // ── Device IDs ─────────────────────────────────────────────────
 String deviceId, shortId, mdnsHost, mdnsFqdn;
 static String _otaTopic;
+static String pendingOtaUrl;   // set from MQTT callback, consumed in loop()
 
 // ── WiFi config ────────────────────────────────────────────────
 struct WifiCfg { String ssid, pass; } wifiCfg;
@@ -308,6 +309,8 @@ static String macSuffix6() {
   char buf[8]; snprintf(buf, sizeof(buf), "%02X%02X%02X", mac[3], mac[4], mac[5]);
   return String(buf);
 }
+// Round to 2 decimals for JSON output (double avoids float noise like 3.700000048)
+static double r2(float v) { return round((double)v * 100.0) / 100.0; }
 static void applyTopics() {
   topicTelemetry = mqttCfg.cmdTopic + "/telemetry";
   topicStatus    = mqttCfg.cmdTopic + "/status";
@@ -336,6 +339,15 @@ static void loadMqttCfg() {
   mqttCfg.pass     = prefs.getString("pass", "");
   mqttCfg.cmdTopic = prefs.getString("cmd",  "");
   prefs.end();
+
+  // Fix 3: if previously provisioned, always enable MQTT
+  prefs.begin("prov", true);
+  bool provisioned = prefs.getBool("done", false);
+  prefs.end();
+  if (provisioned && mqttCfg.uri.length() > 0) {
+    mqttCfg.enabled = true;
+  }
+
   applyTopics();
 }
 static void saveMqttCfg() {
@@ -353,7 +365,7 @@ static void loadOffsets() {
   offs.P     = prefs.getFloat("p",     0);
   offs.K     = prefs.getFloat("k",     0);
   offs.pH    = prefs.getFloat("ph",    0);
-  offs.EC    = prefs.getFloat("ec",    0);
+  offs.EC    = prefs.getFloat("ec_ms", 0);  // mS/cm (old "ec" key was µS/cm, ignored)
   offs.Moist = prefs.getFloat("moist", 0);
   offs.Temp  = prefs.getFloat("temp",  0);
   prefs.end();
@@ -364,7 +376,7 @@ static void saveOffsets() {
   prefs.putFloat("p",     offs.P);
   prefs.putFloat("k",     offs.K);
   prefs.putFloat("ph",    offs.pH);
-  prefs.putFloat("ec",    offs.EC);
+  prefs.putFloat("ec_ms", offs.EC);
   prefs.putFloat("moist", offs.Moist);
   prefs.putFloat("temp",  offs.Temp);
   prefs.end();
@@ -373,9 +385,19 @@ static void saveOffsets() {
 // =============================================================
 //  OTA
 // =============================================================
+// Parses "a.b.c" into one comparable number; false if it is not that form.
+static bool fwVersionNum(const char* v, uint32_t& out) {
+  unsigned a, b, c; char tail;
+  if (!v || sscanf(v, "%u.%u.%u%c", &a, &b, &c, &tail) != 3 || a > 255 || b > 255 || c > 255) return false;
+  out = (a << 16) | (b << 8) | c;
+  return true;
+}
+
 static void performOTA(const String& url) {
   Serial.printf("[OTA] Starting from: %s\n", url.c_str());
-  WiFiClient httpClient;
+  // Platform serves firmware over https — plain WiFiClient cannot fetch it.
+  WiFiClientSecure httpClient;
+  httpClient.setInsecure();  // matches provisioning's TLS handling
   httpUpdate.rebootOnUpdate(true);
   auto ret = httpUpdate.update(httpClient, url);
   if (ret == HTTP_UPDATE_FAILED)
@@ -389,13 +411,22 @@ static void readSensor() {
   uint8_t result = modbusNode.readHoldingRegisters(0x0000, 7);
   if (result == modbusNode.ku8MBSuccess) {
     sens.Moist = modbusNode.getResponseBuffer(0) / 10.0f + offs.Moist;
-    sens.Temp  = modbusNode.getResponseBuffer(1) / 10.0f + offs.Temp;
-    sens.EC    = modbusNode.getResponseBuffer(2)          + offs.EC;
+    sens.Temp  = (int16_t)modbusNode.getResponseBuffer(1) / 10.0f + offs.Temp;  // signed
+    sens.EC    = modbusNode.getResponseBuffer(2) / 1000.0f + offs.EC;  // µS/cm → mS/cm
     sens.pH    = modbusNode.getResponseBuffer(3) / 10.0f + offs.pH;
-    sens.N     = modbusNode.getResponseBuffer(4) / 10.0f + offs.N;
-    sens.P     = modbusNode.getResponseBuffer(5) / 10.0f + offs.P;
-    sens.K     = modbusNode.getResponseBuffer(6) / 10.0f + offs.K;
+    sens.N     = modbusNode.getResponseBuffer(4)          + offs.N;  // mg/kg, no scaling
+    sens.P     = modbusNode.getResponseBuffer(5)          + offs.P;
+    sens.K     = modbusNode.getResponseBuffer(6)          + offs.K;
     sens.valid = true;
+    static uint32_t lastRawLog = 0;
+    if (millis() - lastRawLog >= 10000) {
+      lastRawLog = millis();
+      Serial.printf("[Modbus] raw: moist=%u temp=%d ec=%u ph=%u N=%u P=%u K=%u\n",
+        modbusNode.getResponseBuffer(0), (int16_t)modbusNode.getResponseBuffer(1),
+        modbusNode.getResponseBuffer(2), modbusNode.getResponseBuffer(3),
+        modbusNode.getResponseBuffer(4), modbusNode.getResponseBuffer(5),
+        modbusNode.getResponseBuffer(6));
+    }
   } else {
     sens.N = sens.P = sens.K = sens.pH = sens.EC = sens.Moist = sens.Temp = -1;
     sens.valid = false;
@@ -408,14 +439,16 @@ static void readSensor() {
 // =============================================================
 static void publishTelemetry() {
   if (!mqttConnected || !mqttCfg.cmdTopic.length()) return;
+  if (!sens.valid) return;  // don't push -1 placeholders to the platform
   StaticJsonDocument<256> doc;
-  doc["N"]     = sens.N;
-  doc["P"]     = sens.P;
-  doc["K"]     = sens.K;
-  doc["pH"]    = sens.pH;
-  doc["EC"]    = sens.EC;
-  doc["Moist"] = sens.Moist;
-  doc["Temp"]  = sens.Temp;
+  doc["N"] = r2(sens.N);
+  doc["P"] = r2(sens.P);
+  doc["K"] = r2(sens.K);
+  doc["pH"] = r2(sens.pH);
+  doc["EC"] = r2(sens.EC);
+  doc["moisture"] = r2(sens.Moist);  // platform field name
+  doc["Temp"] = r2(sens.Temp);
+  doc["fw"]   = FW_VERSION;  // platform hides this field; lets you confirm OTA
   char buf[256];
   serializeJson(doc, buf, sizeof(buf));
   esp_mqtt_client_publish(mqttHandle, topicTelemetry.c_str(), buf, 0, 0, 0);
@@ -447,9 +480,15 @@ static void mqttEventHandler(void* arg, esp_event_base_t base,
           if (deserializeJson(doc, msg) == DeserializationError::Ok) {
             const char* ver = doc["version"];
             const char* url = doc["url"];
-            if (url && ver && String(ver) != FW_VERSION) {
-              Serial.printf("[OTA] New fw %s\n", ver);
-              performOTA(url);
+            uint32_t want = 0, have = 0;
+            // Only install a newer version: OTA commands are retained, so a stale
+            // command for an older version must not downgrade a USB-flashed board.
+            if (url && ver && fwVersionNum(ver, want) && fwVersionNum(FW_VERSION, have) && want <= have) {
+              Serial.printf("[OTA] Ignoring fw %s (have %s, not newer)\n", ver, FW_VERSION);
+            } else if (url && ver && String(ver) != FW_VERSION) {
+              Serial.printf("[OTA] New fw %s (have %s) — queued for main loop\n", ver, FW_VERSION);
+              // Don't block in the MQTT task (small stack): run TLS download in loop().
+              pendingOtaUrl = url;
             }
           }
         }
@@ -479,7 +518,7 @@ static void mqttStart() {
   cfg.lwt_qos              = 1;
   cfg.lwt_retain           = 1;
   cfg.reconnect_timeout_ms = 5000;
-  cfg.cert_pem             = ISRG_ROOT_X1;
+  // Fix 6: cert_pem removed — platform returns ws:// URI (plain WebSocket)
   Serial.printf("[MQTT] Starting — uri=%s\n", mqttCfg.uri.c_str());
   mqttHandle = esp_mqtt_client_init(&cfg);
   esp_mqtt_client_register_event(mqttHandle, (esp_mqtt_event_id_t)ESP_EVENT_ANY_ID, mqttEventHandler, nullptr);
@@ -534,11 +573,18 @@ static void startMDNS() {
 // =============================================================
 static void doProvision(const String& topic, const String& apiKey,
                         AsyncWebServerRequest* req) {
+  // Fix 1: fail fast if WiFi not connected
+  if (WiFi.status() != WL_CONNECTED) {
+    req->send(400, "application/json", "{\"ok\":false,\"error\":\"not_connected\"}");
+    return;
+  }
+
   WiFiClientSecure tls;
   tls.setInsecure();
   HTTPClient http;
   String url = String(PLATFORM_API_URL) + "/api/provision";
   http.begin(tls, url);
+  http.setFollowRedirects(HTTPC_DISABLE_FOLLOW_REDIRECTS);  // Fix 2
   http.addHeader("Content-Type", "application/json");
   http.addHeader("x-api-key", apiKey);
 
@@ -548,7 +594,10 @@ static void doProvision(const String& topic, const String& apiKey,
   String bodyStr;
   serializeJson(body, bodyStr);
 
+  Serial.printf("[PROV] POST %s\n", url.c_str());
   int code = http.POST(bodyStr);
+  Serial.printf("[PROV] HTTP %d\n", code);
+
   if (code == 200 || code == 201) {
     String resp = http.getString();
     http.end();
@@ -561,6 +610,14 @@ static void doProvision(const String& topic, const String& apiKey,
         mqttCfg.user     = cfg["user"]  | "";
         mqttCfg.pass     = cfg["pass"]  | "";
         mqttCfg.cmdTopic = cfg["topic"] | topic.c_str();
+
+        // Fix 5: log parsed provisioning result
+        Serial.printf("[PROV] uri=%s\n", mqttCfg.uri.c_str());
+        Serial.printf("[PROV] user=%s\n", mqttCfg.user.c_str());
+        Serial.printf("[PROV] pass=%s (len=%d)\n",
+                      mqttCfg.pass.length() ? "***" : "(empty)", mqttCfg.pass.length());
+        Serial.printf("[PROV] topic=%s\n", mqttCfg.cmdTopic.c_str());
+
         saveMqttCfg();
         applyTopics();
         mqttStart();
@@ -621,18 +678,27 @@ static void setupRoutes_AP() {
     r->send(LittleFS, "/www/ap.html", "text/html");
   });
 
-  // WiFi scan
+  // Fix 4: async WiFi scan — avoids blocking web server (WDT risk)
   server.on("/api/scan", HTTP_GET, [](AsyncWebServerRequest* r){
-    int n = WiFi.scanNetworks();
-    String json = "{\"networks\":[";
+    int n = WiFi.scanComplete();
+    if (n == WIFI_SCAN_RUNNING) {
+      r->send(200, "application/json", "{\"scanning\":true,\"networks\":[]}");
+      return;
+    }
+    if (n < 0) {
+      WiFi.scanNetworks(true);
+      r->send(200, "application/json", "{\"scanning\":true,\"networks\":[]}");
+      return;
+    }
+    String json = "{\"scanning\":false,\"networks\":[";
     for (int i = 0; i < n; i++) {
       if (i) json += ",";
-      json += "{\"ssid\":\"" + WiFi.SSID(i) + "\",\"rssi\":" + WiFi.RSSI(i)
+      json += "{\"ssid\":\"" + WiFi.SSID(i) + "\",\"rssi\":" + String(WiFi.RSSI(i))
            + ",\"encryption\":\"" + (WiFi.encryptionType(i) == WIFI_AUTH_OPEN ? "OPEN" : "SECURE") + "\"}";
     }
     json += "]}";
-    r->send(200, "application/json", json);
     WiFi.scanDelete();
+    r->send(200, "application/json", json);
   });
 
   server.on("/api/status", HTTP_GET, [](AsyncWebServerRequest* r){
@@ -700,6 +766,7 @@ static void setupRoutes_STA() {
     if (!requireAuth(r)) return;
     StaticJsonDocument<512> d;
     d["ok"]             = true;
+    d["fw"]             = FW_VERSION;
     d["ip"]             = WiFi.localIP().toString();
     d["mdns"]           = mdnsFqdn;
     d["rssi"]           = WiFi.RSSI();
@@ -716,13 +783,13 @@ static void setupRoutes_STA() {
   server.on("/api/data", HTTP_GET, [](AsyncWebServerRequest* r){
     if (!requireAuth(r)) return;
     StaticJsonDocument<256> d;
-    d["N"]     = sens.N;
-    d["P"]     = sens.P;
-    d["K"]     = sens.K;
-    d["pH"]    = sens.pH;
-    d["EC"]    = sens.EC;
-    d["Moist"] = sens.Moist;
-    d["Temp"]  = sens.Temp;
+    d["N"] = r2(sens.N);
+    d["P"] = r2(sens.P);
+    d["K"] = r2(sens.K);
+    d["pH"] = r2(sens.pH);
+    d["EC"] = r2(sens.EC);
+    d["Moist"] = r2(sens.Moist);
+    d["Temp"] = r2(sens.Temp);
     String out; serializeJson(d, out);
     r->send(200, "application/json", out);
   });
@@ -766,7 +833,9 @@ static void setupRoutes_STA() {
       "text-decoration:none;border-radius:6px;font-weight:600;margin-top:8px}"
       "a.danger{background:#da3633}</style></head><body>"
       "<h1>&#9881; Settings</h1>"
-      "<div class='card'><label>Device ID</label><p>");
+      "<div class='card'><label>Firmware</label><p>");
+    html += FW_VERSION;
+    html += F("</p><label>Device ID</label><p>");
     html += deviceId;
     html += F("</p><label>mDNS</label><p>");
     html += mdnsFqdn;
@@ -836,13 +905,24 @@ void setup() {
 
   Serial.println("[ID] " + deviceId + "  mDNS: " + mdnsFqdn);
 
-  if (!forceAP && connectSTA(20000)) {
-    modeNow = MODE_STA;
-    startMDNS();
+  // A saved SSID means this device was already provisioned. Even if the
+  // initial connect attempt times out (e.g. router still booting after a
+  // power outage), stay in STA mode and let WiFi.setAutoReconnect(true)
+  // (set in connectSTA()) keep retrying in the background — never treat a
+  // temporarily unreachable router as "unprovisioned" and drop to AP mode.
+  // forceAP (BOOT button held at boot) is the only explicit way to AP mode.
+  bool staConnected = !forceAP && connectSTA(20000);
+  modeNow = (!forceAP && (staConnected || wifiCfg.ssid.length())) ? MODE_STA : MODE_AP;
+
+  if (modeNow == MODE_STA) {
+    if (staConnected) {
+      startMDNS();
+    } else {
+      Serial.println("[WiFi] STA not connected yet — will keep retrying in background.");
+    }
     setupRoutes_STA();
     mqttStart();
   } else {
-    modeNow = MODE_AP;
     startAPPortal();
     setupRoutes_AP();
   }
@@ -853,6 +933,32 @@ void loop() {
     dns.processNextRequest();
     delay(10);
     return;
+  }
+
+  // MODE_STA self-heal: start mDNS once WiFi finally connects (covers the
+  // case where setup() entered STA mode before the initial connect
+  // succeeded), and nudge WiFi.reconnect() periodically as a safety net
+  // in case autoReconnect stalls. Never falls back to AP mode here.
+  {
+    static bool     mdnsStarted   = false;
+    static uint32_t lastReconnect = 0;
+    if (WiFi.status() == WL_CONNECTED) {
+      if (!mdnsStarted) {
+        startMDNS();
+        mdnsStarted = true;
+      }
+    } else if (millis() - lastReconnect > 30000) {
+      lastReconnect = millis();
+      Serial.println("[WiFi] Not connected — nudging reconnect.");
+      WiFi.reconnect();
+    }
+  }
+
+  // Pending OTA — run on the main task so the TLS download has a normal stack.
+  if (pendingOtaUrl.length()) {
+    String url = pendingOtaUrl;
+    pendingOtaUrl = "";
+    performOTA(url);
   }
 
   uint32_t now = millis();
